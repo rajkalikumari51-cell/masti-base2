@@ -63,13 +63,54 @@ function persistLocalStateFile() {
   }
 }
 
-function resolveMediaForStorageKey(safeKey: string): {
+type ResolvedMediaAccess = {
   found: boolean;
   isPrivate: boolean;
   ownerId?: string;
   mediaId: string;
   tokenVersion: number;
-} {
+};
+
+// Short-lived per-instance memo of "which media owns this stored file", so the
+// many byte-range and HLS segment requests of one playback do not each reload
+// the whole app snapshot. Cleared whenever this instance saves a change.
+const MEDIA_ACCESS_TTL_MS = 30_000;
+const MEDIA_ACCESS_MAX_ENTRIES = 5_000;
+const mediaAccessCache = new Map<string, { value: ResolvedMediaAccess; expires: number }>();
+
+function readCachedMediaAccess(safeKey: string): ResolvedMediaAccess | null {
+  const hit = mediaAccessCache.get(safeKey);
+  if (!hit) return null;
+  if (hit.expires <= Date.now()) {
+    mediaAccessCache.delete(safeKey);
+    return null;
+  }
+  return hit.value;
+}
+
+function rememberMediaAccess(safeKey: string, value: ResolvedMediaAccess): void {
+  if (mediaAccessCache.size >= MEDIA_ACCESS_MAX_ENTRIES) mediaAccessCache.clear();
+  mediaAccessCache.set(safeKey, { value, expires: Date.now() + MEDIA_ACCESS_TTL_MS });
+}
+
+function listMediaStorageKeys(media: any): string[] {
+  const keys = new Set<string>();
+  const add = (raw: unknown) => {
+    const key = typeof raw === "string" ? normalizeStorageKey(raw) : "";
+    if (key) keys.add(key);
+  };
+  add(media?.storedName);
+  for (const value of Object.values(media?.qualityFiles || {})) add(value);
+  for (const entry of Object.values(media?.hlsFiles || {}) as any[]) {
+    if (!entry) continue;
+    add(entry.playlist);
+    add(entry.initSegment);
+    if (Array.isArray(entry.segments)) entry.segments.forEach(add);
+  }
+  return [...keys];
+}
+
+function resolveMediaForStorageKey(safeKey: string): ResolvedMediaAccess {
   const encodedKey = safeKey.split("/").map(encodeURIComponent).join("/");
   const suffixPlain = `/uploads/${safeKey}`;
   const suffixEncoded = `/uploads/${encodedKey}`;
@@ -222,7 +263,8 @@ export async function proxyStorageObject(
   signedUrl: string,
   expectedStorageOrigin: string,
   contentType: string,
-  fetcher: typeof fetch = fetch
+  fetcher: typeof fetch = fetch,
+  options: { authorization?: string; cacheControl?: string } = {}
 ): Promise<Response> {
   const notFound = () => Response.json(
     { success: false, error: "Media file not found" },
@@ -244,6 +286,7 @@ export async function proxyStorageObject(
     if (range && /^bytes=(?:\d+-\d*|-\d+)$/.test(range)) {
       upstreamHeaders.set("Range", range);
     }
+    if (options.authorization) upstreamHeaders.set("Authorization", options.authorization);
     const upstream = await fetcher(target.href, {
       method: "GET",
       headers: upstreamHeaders,
@@ -268,7 +311,7 @@ export async function proxyStorageObject(
       ...CORS,
       ...UPLOAD_SECURITY_HEADERS,
       "Content-Type": contentType,
-      "Cache-Control": "private, no-store",
+      "Cache-Control": options.cacheControl || "private, no-store",
       "Accept-Ranges": upstream.headers.get("accept-ranges") || "bytes",
     });
     for (const name of ["content-length", "content-range", "etag", "last-modified"]) {
@@ -369,26 +412,34 @@ export async function handleLegacy(request: Request): Promise<Response> {
     return allowSupabaseWrite;
   };
 
-  const loadAuthRoles = async (): Promise<void> => {
-    if (!useSupabase || !supabaseAdmin) return;
+  const fetchAuthRoleMap = async (): Promise<Record<string, string> | null> => {
+    if (!useSupabase || !supabaseAdmin) return null;
     try {
       const { data: roleRows, error } = await supabaseAdmin
         .from("user_roles")
         .select("user_id, role");
       if (error) {
         console.error("[MastiBase] Failed to load account roles:", error.message);
-        db.__applyAuthRoles({});
-        return;
+        return {};
       }
       const roleByAuthUserId: Record<string, string> = {};
       for (const row of roleRows ?? []) {
         if (row.user_id && row.role) roleByAuthUserId[row.user_id] = row.role;
       }
-      db.__applyAuthRoles(roleByAuthUserId);
+      return roleByAuthUserId;
     } catch (error) {
       console.error("[MastiBase] Failed to load account roles:", error);
-      db.__applyAuthRoles({});
+      return {};
     }
+  };
+
+  // Roles are fetched alongside the snapshot and applied after it is hydrated.
+  const loadDbStateWithRoles = async (): Promise<boolean> => {
+    const pendingRoles = fetchAuthRoleMap();
+    const allowSupabaseWrite = await loadDbState();
+    const roleMap = await pendingRoles;
+    if (roleMap) db.__applyAuthRoles(roleMap);
+    return allowSupabaseWrite;
   };
 
   // Media files: serve from Supabase storage if configured, otherwise local /tmp/mastibase-uploads with full HTTP 206 Byte-Range streaming.
@@ -405,9 +456,26 @@ export async function handleLegacy(request: Request): Promise<Response> {
       return Response.json({ success: false, error: "Unsupported or invalid media key" }, { status: 403, headers: CORS });
     }
 
-    await loadDbState();
-    await loadAuthRoles();
-    const resolved = resolveMediaForStorageKey(safeKey);
+    // Media bytes never change the snapshot, so a recent lookup is reused instead
+    // of reloading all app data for every range request or HLS segment.
+    let resolved = useSupabase ? readCachedMediaAccess(safeKey) : null;
+    let stateLoaded = false;
+    if (!resolved) {
+      await loadDbState();
+      stateLoaded = true;
+      resolved = resolveMediaForStorageKey(safeKey);
+      if (resolved.found && useSupabase) {
+        rememberMediaAccess(safeKey, resolved);
+        // One playback touches every quality file and HLS segment of the same video,
+        // so remember them together instead of reloading app data per segment.
+        const owningMedia = resolved.mediaId ? db.getMediaById(resolved.mediaId) : null;
+        if (owningMedia) {
+          for (const siblingKey of listMediaStorageKeys(owningMedia)) {
+            if (siblingKey !== safeKey) rememberMediaAccess(siblingKey, resolved);
+          }
+        }
+      }
+    }
     if (!resolved.found) {
       return Response.json(
         { success: false, error: "Media file not found or has been deleted" },
@@ -425,6 +493,14 @@ export async function handleLegacy(request: Request): Promise<Response> {
         const authHeader = request.headers.get("authorization");
         const tokenOrKey = apiKey?.trim() || (authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
         if (tokenOrKey) {
+          // Account and role checks need the full snapshot; only this rare path loads it.
+          if (stateLoaded) {
+            const roleMap = await fetchAuthRoleMap();
+            if (roleMap) db.__applyAuthRoles(roleMap);
+          } else {
+            await loadDbStateWithRoles();
+            stateLoaded = true;
+          }
           const user = await resolveUserFromAuth(tokenOrKey);
           if (user && (user.role === "admin" || (ownerId && user.id === ownerId))) {
             authorized = true;
@@ -440,13 +516,35 @@ export async function handleLegacy(request: Request): Promise<Response> {
       }
     }
 
-    const cacheControl = "private, no-store";
+    // Public media may be reused by the player (loops, seeks, pre-buffered next video);
+    // private media is never stored by the browser.
+    const cacheControl = isPrivate ? "private, no-store" : "public, max-age=3600";
 
     if (useSupabase && bucket) {
+      // Fetch the stored object directly with the server credential: one storage
+      // round trip on a stable address, instead of signing a fresh link each time.
+      try {
+        const storageOrigin = (process.env["SUPABASE_URL"] || "").replace(/\/+$/, "");
+        const serviceKey = process.env["SUPABASE_SERVICE_ROLE_KEY"] || "";
+        if (storageOrigin && serviceKey) {
+          const encodedObjectKey = safeKey.split("/").map(encodeURIComponent).join("/");
+          const direct = await proxyStorageObject(
+            request,
+            `${storageOrigin}/storage/v1/object/authenticated/uploads/${encodedObjectKey}`,
+            storageOrigin,
+            mimeType,
+            fetch,
+            { authorization: `Bearer ${serviceKey}`, cacheControl }
+          );
+          if (direct.status !== 404) return direct;
+        }
+      } catch {
+        // Fall through to the signed-link path below.
+      }
       try {
         const { data, error } = await bucket.createSignedUrl(safeKey, 60);
         if (!error && data?.signedUrl) {
-          const proxied = await proxyStorageObject(request, data.signedUrl, process.env["SUPABASE_URL"] || "", mimeType);
+          const proxied = await proxyStorageObject(request, data.signedUrl, process.env["SUPABASE_URL"] || "", mimeType, fetch, { cacheControl });
           if (proxied.status !== 404) {
             return proxied;
           }
@@ -636,6 +734,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
         const updated = db.updateMediaFile(mediaId, mergedPatch as any);
         if (db.__dirty) {
+          mediaAccessCache.clear();
           if (useSupabase && supabaseAdmin) {
             if (allowSupabaseWrite) {
               const { error } = await supabaseAdmin
@@ -691,8 +790,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
   const isReadOnly = request.method === "GET" || request.method === "HEAD";
 
   const executeWithDb = async (): Promise<Response> => {
-    const allowSupabaseWrite = await loadDbState();
-    await loadAuthRoles();
+    const allowSupabaseWrite = await loadDbStateWithRoles();
     schedulePendingVideosSweep(storageBridge);
 
     const req: any = {
@@ -913,6 +1011,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
     }
 
     if (db.__dirty) {
+      mediaAccessCache.clear();
       const deletedKeys = db.consumeDeletedUploadKeys();
       if (deletedKeys.length > 0) {
         if (useSupabase && bucket) {

@@ -44,3 +44,7 @@ use the editor.
 - Validate HLS segment signatures before saving uploaded segments; extension-based MIME selection is not sufficient.
 - Never cap or trim stored collections in `app_state` (history, events, social records); the owner requires all data to persist until they delete it. Short-lived session/token entries may still expire.
 - Register the `ADMIN_API_KEY` secret as an owner API key on every `app_state` hydrate and accept it at the API gate, so companion apps holding the owner's configured key stay connected; revocation still wins.
+- Serve `/uploads` media without reloading `app_state` per request: reuse the short-lived per-instance media-access memo (cleared on every save) and load the full snapshot only for the owner/admin credential path, because each HLS segment and byte-range request otherwise pays a full data load and playback stalls.
+- Fetch stored objects for `/uploads` through the authenticated storage endpoint with the server credential, not a freshly signed link per request; a stable upstream address keeps storage caching effective.
+- Variant HLS playlists must address saved segments directly at `/uploads/...` (signed for private videos); keep the segment route only as a fallback, since a redirect per segment doubles latency.
+- Only public media may send a cacheable `Cache-Control`; private media stays `private, no-store`.

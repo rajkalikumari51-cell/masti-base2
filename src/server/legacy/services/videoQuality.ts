@@ -339,8 +339,15 @@ export function buildMasterM3u8(params: {
  * Rewrites relative segment URIs and #EXT-X-MAP URIs inside a media playlist
  * to point to `/api/v1/hls/:id/:quality/segment/:file`.
  */
-export function rewriteVariantPlaylistUrls(playlistText: string, segmentBaseUrl: string): string {
+export function rewriteVariantPlaylistUrls(
+  playlistText: string,
+  segmentBaseUrl: string,
+  resolveDirectUrl?: (filename: string) => string | null
+): string {
   const cleanBase = segmentBaseUrl.replace(/\/+$/, '');
+  // A known saved segment is addressed directly; anything else keeps the segment route.
+  const urlFor = (filename: string) =>
+    resolveDirectUrl?.(filename) || `${cleanBase}/${encodeURIComponent(filename)}`;
   return playlistText
     .split(/\r?\n/)
     .map(line => {
@@ -349,16 +356,16 @@ export function rewriteVariantPlaylistUrls(playlistText: string, segmentBaseUrl:
       if (trimmed.startsWith('#EXT-X-MAP:')) {
         return trimmed.replace(/URI="([^"]+)"/, (_m, uri) => {
           const filename = path.posix.basename(String(uri).split('?')[0]);
-          return `URI="${cleanBase}/${encodeURIComponent(filename)}"`;
+          return `URI="${urlFor(filename)}"`;
         });
       }
       if (trimmed.startsWith('#')) return line;
       if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/api/v1/hls/')) {
         const filename = path.posix.basename(trimmed.split('?')[0]);
-        return `${cleanBase}/${encodeURIComponent(filename)}`;
+        return urlFor(filename);
       }
       const filename = path.posix.basename(trimmed.split('?')[0]);
-      return `${cleanBase}/${encodeURIComponent(filename)}`;
+      return urlFor(filename);
     })
     .join('\n');
 }

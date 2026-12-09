@@ -26,6 +26,19 @@ function getVisibleVideo(req: AuthenticatedRequest, res: Response) {
   return item;
 }
 
+function findStoredSegmentKey(entry: any, filename: string): string | undefined {
+  return [...(Array.isArray(entry.segments) ? entry.segments : []), entry.initSegment]
+    .map((key: string | undefined) => normalizeStorageKey(String(key || '')))
+    .filter(Boolean)
+    .find((key: string) => key.split('/').at(-1) === filename);
+}
+
+function signedSegmentPath(item: any, storedKey: string): string {
+  const encodedKey = storedKey.split('/').map(encodeURIComponent).join('/');
+  const tokenVersion = Math.max(1, Number(item.tokenVersion) || 1);
+  return signUploadUrlPath(`/uploads/${encodedKey}`, item.visibility === 'private', 3600, tokenVersion, item.id);
+}
+
 function getHlsEntry(item: any, quality: string) {
   if (quality !== 'original' && !(REAL_QUALITY_LEVELS as readonly string[]).includes(quality)) {
     return null;
@@ -82,7 +95,15 @@ router.get('/:id/:quality/index.m3u8', optionalAuth, async (req: AuthenticatedRe
 
     const playlist = await (req as any)._readUploadText(playlistKey);
     const segmentBase = `/api/v1/hls/${encodeURIComponent(item.id)}/${encodeURIComponent(req.params.quality)}/segment`;
-    const rewritten = rewriteVariantPlaylistUrls(playlist, segmentBase);
+    // Point each saved segment straight at media delivery so playback does not pay
+    // for an extra redirect (and a second full data load) on every 2-second segment.
+    const rewritten = rewriteVariantPlaylistUrls(playlist, segmentBase, (filename: string) => {
+      if (!isSafeHlsSegmentFilename(filename)) return null;
+      const storedKey = findStoredSegmentKey(entry, filename);
+      if (!storedKey) return null;
+      const target = signedSegmentPath(item, storedKey);
+      return target.startsWith('/uploads/') && !target.startsWith('//') ? target : null;
+    });
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', item.visibility === 'private' ? 'private, no-store' : 'public, max-age=300');
     res.type(PLAYLIST_MIME);
@@ -102,17 +123,12 @@ router.get('/:id/:quality/segment/:filename', optionalAuth, (req: AuthenticatedR
     return res.status(404).json({ success: false, error: 'HLS segment not found' });
   }
 
-  const storedKeys = [...(Array.isArray(entry.segments) ? entry.segments : []), entry.initSegment]
-    .map((key: string | undefined) => normalizeStorageKey(String(key || '')))
-    .filter(Boolean);
-  const storedKey = storedKeys.find((key: string) => key.split('/').at(-1) === filename);
+  const storedKey = findStoredSegmentKey(entry, filename);
   if (!storedKey) {
     return res.status(404).json({ success: false, error: 'HLS segment not found' });
   }
 
-  const encodedKey = storedKey.split('/').map(encodeURIComponent).join('/');
-  const tokenVersion = Math.max(1, Number((item as any).tokenVersion) || 1);
-  const redirectTarget = signUploadUrlPath(`/uploads/${encodedKey}`, item.visibility === 'private', 3600, tokenVersion, item.id);
+  const redirectTarget = signedSegmentPath(item, storedKey);
   if (!redirectTarget.startsWith('/uploads/') || redirectTarget.startsWith('//') || redirectTarget.startsWith('/\\')) {
     return res.status(400).json({ success: false, error: 'Blocked unsafe segment redirect' });
   }

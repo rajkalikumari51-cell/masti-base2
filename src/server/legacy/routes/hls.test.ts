@@ -78,7 +78,9 @@ describe('HLS delivery routes', () => {
       _readUploadText: async () => '#EXTM3U\n#EXTINF:2.0,\nseg_0000.ts\n#EXT-X-ENDLIST',
     });
     expect(playlist.res.statusCode).toBe(200);
-    expect(playlist.res.body).toContain(`/api/v1/hls/${video.id}/360p/segment/seg_0000.ts`);
+    // Saved segments are addressed directly, with no per-segment redirect hop.
+    expect(playlist.res.body).toContain(`/uploads/${video.hlsFiles?.['360p']?.segments[0]}`);
+    expect(playlist.res.body).not.toContain('/segment/seg_0000.ts');
 
     const segment = await dispatch(`/${video.id}/360p/segment/seg_0000.ts`);
     expect(segment.res.statusCode).toBe(302);

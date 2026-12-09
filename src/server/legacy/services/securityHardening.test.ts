@@ -594,6 +594,35 @@ describe('Full Security Hardening Verification Suite', () => {
     expect(Array.from(new Uint8Array(await response.arrayBuffer()))).toEqual([1, 2, 3]);
   });
 
+  it('fetches stored media with the server credential and lets only public media be cached', async () => {
+    let sentAuthorization = '';
+    const fetcher: typeof fetch = async (_input, init) => {
+      sentAuthorization = new Headers(init?.headers).get('authorization') || '';
+      return new Response(new Uint8Array([7]), { status: 200, headers: { 'Content-Length': '1' } });
+    };
+    const publicResponse = await proxyStorageObject(
+      new Request('https://app.example/uploads/hls/v1/360p/seg_0000.ts'),
+      'https://storage.example/storage/v1/object/authenticated/uploads/hls/v1/360p/seg_0000.ts',
+      'https://storage.example',
+      'video/mp2t',
+      fetcher,
+      { authorization: 'Bearer server-only', cacheControl: 'public, max-age=3600' },
+    );
+    expect(sentAuthorization).toBe('Bearer server-only');
+    expect(publicResponse.headers.get('Cache-Control')).toBe('public, max-age=3600');
+    expect(publicResponse.headers.get('Authorization')).toBeNull();
+
+    const privateResponse = await proxyStorageObject(
+      new Request('https://app.example/uploads/clip.mp4'),
+      'https://storage.example/storage/v1/object/authenticated/uploads/clip.mp4',
+      'https://storage.example',
+      'video/mp4',
+      fetcher,
+      { authorization: 'Bearer server-only' },
+    );
+    expect(privateResponse.headers.get('Cache-Control')).toBe('private, no-store');
+  });
+
   it('eliminates static admin key, dead legacy social router, and enforces call participant authorization on /call/status', async () => {
     expect(fs.existsSync(path.resolve(process.cwd(), 'src/server/legacy/social.ts'))).toBe(false);
 
