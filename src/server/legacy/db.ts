@@ -3011,9 +3011,6 @@ class Database {
     };
 
     this.data.watch_history.unshift(event);
-    if (this.data.watch_history.length > 5000) {
-      this.data.watch_history = this.data.watch_history.slice(0, 5000);
-    }
     return event;
   }
 
@@ -3238,9 +3235,6 @@ class Database {
             viewedAt: new Date(nowMs).toISOString(),
           });
           challengeViewCounted = true;
-          if (this.data.challenge_view_events.length > 50000) {
-            this.data.challenge_view_events = this.data.challenge_view_events.slice(-50000);
-          }
         }
       }
 
@@ -5463,9 +5457,6 @@ class Database {
     };
 
     this.data.search_history.unshift(item);
-    if (this.data.search_history.length > 500) {
-      this.data.search_history = this.data.search_history.slice(0, 500);
-    }
     this.persist();
     return item;
   }
