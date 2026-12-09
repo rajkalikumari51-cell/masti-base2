@@ -16,6 +16,7 @@ const isStaleOrDeadHost = (url: string): boolean => {
   const lower = url.toLowerCase();
   return (
     lower.includes('://masti-base.lovable.app') ||
+    lower.includes('://masti-basen.lovable.app') ||
     lower.includes('.replit.app') ||
     lower.includes('rajkalifacts')
   );

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { getApiBaseUrl, apiUrl, fetchWithOriginFallback } from './apiUrl';
+import { getApiBaseUrl, apiUrl, fetchWithOriginFallback, PUBLIC_SERVER_URL } from './apiUrl';
 import { api } from '../services/api';
 
 describe('apiUrl & safe JSON response handling', () => {
@@ -15,6 +15,13 @@ describe('apiUrl & safe JSON response handling', () => {
     expect(getApiBaseUrl()).toBe('');
     expect(localStorage.getItem('mb_custom_server_url')).toBeNull();
     expect(apiUrl('/api/v1/media?limit=100')).toBe('/api/v1/media?limit=100');
+  });
+
+  it('uses masti-base2 as the public server URL and drops a saved old masti-basen URL', () => {
+    expect(PUBLIC_SERVER_URL).toBe('https://masti-base2.lovable.app');
+    localStorage.setItem('mb_custom_server_url', 'https://masti-basen.lovable.app');
+    expect(getApiBaseUrl()).toBe('');
+    expect(localStorage.getItem('mb_custom_server_url')).toBeNull();
   });
 
   it('falls back to same-origin path and clears unreachable custom server URL on network failure', async () => {

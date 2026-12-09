@@ -688,7 +688,7 @@ user?.getIdToken(true)?.addOnCompleteListener { task ->
             }.build()
 
         // Step 3: Fetch MastiBase Video Feed
-        // GET https://bfa13a34-5b66-4d87-a7a1-6c09e6e4bd79-00-h78h2s7wr35n.pike.replit.dev/api/videos/feed
+        // GET https://masti-base2.lovable.app/api/videos/feed
     }
 }`, 'code_kotlin')}
                     className="flex items-center gap-1 text-amber-500 hover:text-amber-600"
@@ -714,7 +714,7 @@ user?.getIdToken(true)?.addOnCompleteListener { task ->
             }.build()
 
         // Step 3: MastiBase Base URL
-        val MASTIBASE_URL = "https://bfa13a34-5b66-4d87-a7a1-6c09e6e4bd79-00-h78h2s7wr35n.pike.replit.dev"
+        val MASTIBASE_URL = "https://masti-base2.lovable.app"
         // Feeds: $MASTIBASE_URL/api/videos/feed
         // Upload: $MASTIBASE_URL/api/videos/upload
         // Likes: $MASTIBASE_URL/api/videos/social/videos/{id}/like
@@ -734,7 +734,7 @@ final String? idToken = await user?.getIdToken();
 
 // Step 2: Make request to MastiBase
 final response = await http.get(
-  Uri.parse('https://bfa13a34-5b66-4d87-a7a1-6c09e6e4bd79-00-h78h2s7wr35n.pike.replit.dev/api/videos/feed'),
+  Uri.parse('https://masti-base2.lovable.app/api/videos/feed'),
   headers: {
     'Authorization': 'Bearer $idToken',
     'Content-Type': 'application/json',
@@ -753,7 +753,7 @@ final String? idToken = await user?.getIdToken();
 
 // Step 2: Make request to MastiBase
 final response = await http.get(
-  Uri.parse('https://bfa13a34-5b66-4d87-a7a1-6c09e6e4bd79-00-h78h2s7wr35n.pike.replit.dev/api/videos/feed'),
+  Uri.parse('https://masti-base2.lovable.app/api/videos/feed'),
   headers: {
     'Authorization': 'Bearer $idToken',
     'Content-Type': 'application/json',

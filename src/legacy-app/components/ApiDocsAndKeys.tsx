@@ -156,9 +156,10 @@ export const ApiDocsAndKeys: React.FC = () => {
         !saved ||
         saved.includes('replit.app') ||
         saved.includes('rajkalifacts') ||
-        saved.includes('masti-base.lovable.app')
+        saved.includes('masti-base.lovable.app') ||
+        saved.includes('masti-basen.lovable.app')
       ) {
-        if (localStorage.getItem('mb_custom_server_url')?.includes('masti-base.lovable.app')) {
+        if (/masti-basen?\.lovable\.app/.test(localStorage.getItem('mb_custom_server_url') || '')) {
           localStorage.removeItem('mb_custom_server_url');
         }
         return defaultLiveOrigin;
@@ -179,7 +180,8 @@ export const ApiDocsAndKeys: React.FC = () => {
   const currentHost = (
     customServerUrl.includes('replit.app') ||
     customServerUrl.includes('rajkalifacts') ||
-    customServerUrl.includes('masti-base.lovable.app')
+    customServerUrl.includes('masti-base.lovable.app') ||
+    customServerUrl.includes('masti-basen.lovable.app')
       ? defaultLocalHost
       : customServerUrl.trim()
   ) || defaultLocalHost;
