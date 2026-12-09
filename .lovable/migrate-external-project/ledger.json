@@ -1,0 +1,100 @@
+[
+  {
+    "capability": "code",
+    "source": "masti-basen-main_1.zip",
+    "outcome": "Copy full Masti Base app into this project, keeping this project's TanStack/Vite versions",
+    "status": "verified",
+    "next_action": "Build OK, 101 tests pass, home page renders"
+  },
+  {
+    "capability": "schema",
+    "source": "drizzle/migrations/0000-0002",
+    "outcome": "Recreate app_state, uploads bucket access, user_roles in this project's Lovable Cloud",
+    "status": "verified",
+    "next_action": ""
+  },
+  {
+    "capability": "records",
+    "source": "No record export in ZIP",
+    "outcome": "New backend starts empty; old app data stays in the original project",
+    "status": "pending",
+    "next_action": "User to provide export from original project or skip"
+  },
+  {
+    "capability": "auth identities",
+    "source": "Firebase project masti-video-ed711 (kept)",
+    "outcome": "Keep Firebase as login provider",
+    "status": "pending",
+    "next_action": "Add masti-base2.lovable.app to Firebase authorized domains"
+  },
+  {
+    "capability": "authorization",
+    "source": "Legacy API middleware + user_roles",
+    "outcome": "Preserve owner/admin boundaries",
+    "status": "pending",
+    "next_action": "Verify after build"
+  },
+  {
+    "capability": "uploaded file bytes",
+    "source": "No media export in ZIP",
+    "outcome": "New private 'uploads' bucket; old media not included",
+    "status": "migrated",
+    "next_action": "Private uploads bucket created; old media not included"
+  },
+  {
+    "capability": "external providers",
+    "source": "Firebase Auth/Analytics, AdMob config",
+    "outcome": "Preserved as in source",
+    "status": "pending",
+    "next_action": "Verify"
+  },
+  {
+    "capability": "public endpoints",
+    "source": "src/routes/api/$.ts, src/routes/uploads/$.ts",
+    "outcome": "Same paths on the new URL",
+    "status": "verified",
+    "next_action": "/api/health responds"
+  },
+  {
+    "capability": "callbacks",
+    "source": "none found",
+    "outcome": "n/a",
+    "status": "verified",
+    "next_action": ""
+  },
+  {
+    "capability": "webhooks",
+    "source": "none found",
+    "outcome": "n/a",
+    "status": "verified",
+    "next_action": ""
+  },
+  {
+    "capability": "schedules",
+    "source": "cron-auth helper only; no schedule defined in source",
+    "outcome": "none",
+    "status": "verified",
+    "next_action": "none in source"
+  },
+  {
+    "capability": "secrets",
+    "source": "JWT_SECRET, ADMIN_PASSWORD, ADMIN_API_KEY, FIREBASE_PROJECT_ID (names only)",
+    "outcome": "Generate JWT_SECRET; .env not copied",
+    "status": "migrated",
+    "next_action": "JWT_SECRET generated; ADMIN_PASSWORD/ADMIN_API_KEY optional, not set"
+  },
+  {
+    "capability": "cutover",
+    "source": "New URL masti-base2",
+    "outcome": "Publish to masti-base2.lovable.app; original masti-basen untouched",
+    "status": "in_progress",
+    "next_action": "Publish to masti-base2"
+  },
+  {
+    "capability": "verification",
+    "source": "Merged app",
+    "outcome": "Build, tests, preview check",
+    "status": "partial",
+    "next_action": "Sign-in and upload not exercised (needs Firebase domain + user account)"
+  }
+]

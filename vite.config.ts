@@ -3,9 +3,6 @@
 //   - TanStack devtools (dev-only, first), tanstackStart, viteReact, tailwindcss, tsConfigPaths,
 //     nitro (build-only using cloudflare as a default target), VITE_* env injection, @ path alias,
 //     React/TanStack dedupe, error logger plugins, and sandbox detection (port/host/strictPort).
-// Never set ssr.external or resolve.external: the Worker has no runtime module resolution, so
-// the build fails. Never add compression (compressPublicAssets, vite-plugin-compression):
-// hosting already compresses at the edge.
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
 import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 
@@ -14,5 +11,41 @@ export default defineConfig({
     // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
     // nitro/vite builds from this
     server: { entry: "server" },
+  },
+  vite: {
+    optimizeDeps: {
+      entries: [
+        "src/routes/index.tsx",
+        "src/routes/__root.tsx",
+        "src/legacy-app/**/*.{ts,tsx}",
+        "src/lib/**/*.ts",
+      ],
+      include: [
+        "react",
+        "react-dom",
+        "react-dom/client",
+        "react/jsx-runtime",
+        "react/jsx-dev-runtime",
+        "@tanstack/react-query",
+        "@tanstack/react-router",
+        "firebase/app",
+        "firebase/auth",
+        "firebase/analytics",
+        "lucide-react",
+        "axios",
+        "clsx",
+        "tailwind-merge",
+        "sonner",
+        "recharts",
+        "mediabunny",
+        "@ffmpeg/ffmpeg",
+      ],
+      holdUntilCrawlEnd: true,
+    },
+    server: {
+      allowedHosts: true,
+      hmr: process.env["DISABLE_HMR"] !== "true",
+      watch: process.env["DISABLE_HMR"] === "true" ? null : {},
+    },
   },
 });
