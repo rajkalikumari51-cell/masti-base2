@@ -180,7 +180,10 @@ async function hasValidRequestCredential(
   if (snakeQueryKey) apiKeyCandidates.add(snakeQueryKey);
   if (bearer.startsWith("mb_")) apiKeyCandidates.add(bearer);
 
+  const configuredMasterKey = process.env["ADMIN_API_KEY"]?.trim() || "";
   for (const candidate of apiKeyCandidates) {
+    // The owner-configured connection key passes the gate; the route layer still checks revocation.
+    if (configuredMasterKey.length >= 16 && candidate === configuredMasterKey) return true;
     if (useSupabase && supabaseAdmin) {
       try {
         const { data, error } = await supabaseAdmin.rpc("verify_legacy_api_key", { candidate });

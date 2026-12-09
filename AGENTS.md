@@ -43,3 +43,4 @@ use the editor.
 - Do not trust client-reported watch time for creator rewards; qualify playback only through server-timed watch sessions.
 - Validate HLS segment signatures before saving uploaded segments; extension-based MIME selection is not sufficient.
 - Never cap or trim stored collections in `app_state` (history, events, social records); the owner requires all data to persist until they delete it. Short-lived session/token entries may still expire.
+- Register the `ADMIN_API_KEY` secret as an owner API key on every `app_state` hydrate and accept it at the API gate, so companion apps holding the owner's configured key stay connected; revocation still wins.

@@ -538,6 +538,27 @@ class Database {
       else next[k] = Array.isArray(parsed[k]) ? parsed[k] : [];
     }
     this.data = next;
+    this.registerConfiguredMasterKey();
+  }
+  // Keeps the owner-configured connection key (ADMIN_API_KEY) valid on every loaded snapshot,
+  // so companion apps that already hold it stay connected.
+  private registerConfiguredMasterKey() {
+    const envMasterKey = process.env['ADMIN_API_KEY']?.trim();
+    if (!envMasterKey || envMasterKey.length < 16) return;
+    if (!Array.isArray(this.data.api_keys) || !Array.isArray(this.data.users)) return;
+    if (this.isApiKeyRevoked(envMasterKey) || this.data.api_keys.some(k => k.key === envMasterKey)) return;
+    const owner = this.data.users.find(
+      u => u.id === 'usr_rajkali_owner' || (u.email && u.email.toLowerCase() === 'rajkalikumar8789@gmail.com')
+    );
+    if (!owner) return;
+    this.data.api_keys.push({
+      id: 'key_rajkali_master',
+      userId: owner.id,
+      keyName: 'Masti Video Connected Master Key',
+      key: envMasterKey,
+      createdAt: new Date().toISOString()
+    });
+    this.__dirty = true;
   }
   __applyAuthRoles(roleByAuthUserId: Record<string, string>) {
     for (const user of this.data.users) {
