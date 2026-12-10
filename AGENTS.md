@@ -48,3 +48,5 @@ use the editor.
 - Fetch stored objects for `/uploads` through the authenticated storage endpoint with the server credential, not a freshly signed link per request; a stable upstream address keeps storage caching effective.
 - Variant HLS playlists must address saved segments directly at `/uploads/...` (signed for private videos); keep the segment route only as a fallback, since a redirect per segment doubles latency.
 - Only public media may send a cacheable `Cache-Control`; private media stays `private, no-store`.
+- Never copy inline (`data:`) pictures into notifications or other per-event records; store the actor ID and resolve the picture on read, because the whole `app_state` snapshot is loaded on every request and each copy slows all API calls.
+- Treat an `ADMIN_API_KEY` shorter than 16 characters as unset everywhere, so a truncated secret can never become the owner's master key.

@@ -34,6 +34,13 @@ function getNodeFs(): typeof import('node:fs') | null {
   }
 }
 
+// A configured connection key shorter than 16 characters is treated as not set:
+// a truncated value must never become the owner's master key.
+function configuredOwnerApiKey(): string {
+  const value = process.env['ADMIN_API_KEY']?.trim() || '';
+  return value.length >= 16 ? value : '';
+}
+
 function generateRandomApiKey(): string {
   try {
     const bytes = new Uint8Array(12);
@@ -300,7 +307,7 @@ class Database {
     const owner = this.data.users.find(
       u => u.id === 'usr_rajkali_owner' || (u.email && u.email.toLowerCase() === 'rajkalikumar8789@gmail.com')
     );
-    const envMasterKey = process.env['ADMIN_API_KEY']?.trim();
+    const envMasterKey = configuredOwnerApiKey();
     const configuredMasterKey = envMasterKey || (owner?.apiKey && !this.isApiKeyRevoked(owner.apiKey) ? owner.apiKey : '');
     if (owner && configuredMasterKey && !this.isApiKeyRevoked(configuredMasterKey) && !this.data.api_keys.some(k => k.key === configuredMasterKey)) {
       if (owner.apiKey !== configuredMasterKey) {
@@ -327,7 +334,7 @@ class Database {
 
     const ownerEmail = 'rajkalikumar8789@gmail.com';
     const ownerId = 'usr_rajkali_owner';
-    const ownerApiKey = process.env['ADMIN_API_KEY']?.trim() || generateRandomApiKey();
+    const ownerApiKey = configuredOwnerApiKey() || generateRandomApiKey();
 
     const ownerUser: User = {
       id: ownerId,
@@ -416,7 +423,7 @@ class Database {
 
     // Ensure primary owner exists
     const ownerExists = this.data.users.find(u => u.email.toLowerCase() === 'rajkalikumar8789@gmail.com');
-    const configuredMasterKey = process.env['ADMIN_API_KEY']?.trim() || generateRandomApiKey();
+    const configuredMasterKey = configuredOwnerApiKey() || generateRandomApiKey();
     if (!ownerExists) {
       const salt = bcrypt.genSaltSync(10);
       const initialAdminPwd = process.env['ADMIN_PASSWORD'];
@@ -539,12 +546,13 @@ class Database {
     }
     this.data = next;
     this.registerConfiguredMasterKey();
+    this.compactNotificationAvatars();
   }
   // Keeps the owner-configured connection key (ADMIN_API_KEY) valid on every loaded snapshot,
   // so companion apps that already hold it stay connected.
   private registerConfiguredMasterKey() {
-    const envMasterKey = process.env['ADMIN_API_KEY']?.trim();
-    if (!envMasterKey || envMasterKey.length < 16) return;
+    const envMasterKey = configuredOwnerApiKey();
+    if (!envMasterKey) return;
     if (!Array.isArray(this.data.api_keys) || !Array.isArray(this.data.users)) return;
     if (this.isApiKeyRevoked(envMasterKey) || this.data.api_keys.some(k => k.key === envMasterKey)) return;
     const owner = this.data.users.find(
@@ -2355,7 +2363,9 @@ class Database {
       userId: targetCanonicalId,
       actorId: actorCanonicalId,
       actorName: params.actorName || actorUser?.name || 'Masti User',
-      actorAvatar: params.actorAvatar || (actorUser as any)?.avatarUrl || '',
+      // Inline (base64) pictures are never copied into a notification: each copy adds
+      // ~25 KB to the snapshot every request loads. They are resolved from the actor on read.
+      actorAvatar: this.storableNotificationAvatar(params.actorAvatar || (actorUser as any)?.avatarUrl || ''),
       type: params.type,
       title: params.title,
       message: params.message,
@@ -2370,11 +2380,47 @@ class Database {
     return notif;
   }
 
+  private storableNotificationAvatar(avatar?: string): string {
+    const value = typeof avatar === 'string' ? avatar : '';
+    return value.startsWith('data:') ? '' : value;
+  }
+
+  // Moves inline pictures out of saved notifications when the actor's profile still holds
+  // the same picture, so nothing is lost and the snapshot stays small.
+  private compactNotificationAvatars() {
+    if (!Array.isArray(this.data.notifications) || !Array.isArray(this.data.users)) return;
+    const avatarByActor = new Map<string, string>();
+    let changed = false;
+    for (const n of this.data.notifications as any[]) {
+      if (!n || typeof n.actorAvatar !== 'string' || !n.actorAvatar.startsWith('data:')) continue;
+      const actorId = String(n.actorId || '');
+      if (!actorId) continue;
+      if (!avatarByActor.has(actorId)) {
+        avatarByActor.set(actorId, String((this.findUserByIdentifier(actorId) as any)?.avatarUrl || ''));
+      }
+      if (avatarByActor.get(actorId)) {
+        n.actorAvatar = '';
+        changed = true;
+      }
+    }
+    if (changed) this.__dirty = true;
+  }
+
   getUserNotifications(userId: string): Notification[] {
     const aliasSet = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
+    const avatarByActor = new Map<string, string>();
     return this.data.notifications
       .filter(n => aliasSet.has(String(n.userId || '').toLowerCase()))
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map(n => {
+        if (n.actorAvatar) return n;
+        const actorId = String((n as any).actorId || '');
+        if (!actorId) return n;
+        if (!avatarByActor.has(actorId)) {
+          avatarByActor.set(actorId, String((this.findUserByIdentifier(actorId) as any)?.avatarUrl || ''));
+        }
+        return { ...n, actorAvatar: avatarByActor.get(actorId) || '' };
+      });
   }
 
   markNotificationRead(notificationId: string, userId: string): boolean {
