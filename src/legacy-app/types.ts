@@ -220,6 +220,9 @@ export interface ChatMessage {
 export interface Notification {
   id: string;
   userId: string; // recipient MastiBase userId
+  ownerId?: string; // immutable canonical owner MastiBase userId
+  recipientEmail?: string;
+  recipientFirebaseUid?: string;
   actorId: string;
   actorName: string;
   actorAvatar?: string;
