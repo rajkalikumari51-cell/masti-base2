@@ -1083,6 +1083,9 @@ class Database {
         }
         for (const c of this.data.comments) {
           if (c.userId === oldId) c.userId = nextId;
+          if (Array.isArray(c.likedBy)) {
+            c.likedBy = c.likedBy.map(uid => (uid === oldId ? nextId : uid));
+          }
         }
         for (const sh of this.data.shares) {
           if (sh.userId === oldId) sh.userId = nextId;
@@ -2591,6 +2594,46 @@ class Database {
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     }
     return this.data.comments.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+
+  /**
+   * Like / unlike a comment for one user. `desired` forces the state; omitted = toggle.
+   * The like is stored on the comment itself so it survives reloads on every device.
+   */
+  setCommentLike(commentId: string, userId: string, desired?: boolean): { liked: boolean; likesCount: number; comment: Comment } | undefined {
+    const comment = this.data.comments.find(c => c.id === commentId);
+    if (!comment) return undefined;
+    const resolvedId = this.resolveCanonicalUserId(userId);
+    const actor = this.ensureAppUser({ userId: resolvedId });
+    const effectiveUserId = actor?.id || resolvedId;
+    const aliasSet = this.getUserAliasIds(actor, effectiveUserId);
+    const current = Array.isArray(comment.likedBy) ? comment.likedBy : [];
+    const alreadyLiked = current.some(id => aliasSet.has(String(id).toLowerCase()));
+    const nextLiked = typeof desired === 'boolean' ? desired : !alreadyLiked;
+
+    if (nextLiked !== alreadyLiked) {
+      const others = current.filter(id => !aliasSet.has(String(id).toLowerCase()));
+      comment.likedBy = nextLiked ? [...others, effectiveUserId] : others;
+      this.persist();
+    }
+    return { liked: nextLiked, likesCount: (comment.likedBy || []).length, comment };
+  }
+
+  /** Comments for API responses: like totals plus the viewer's own like state, never the raw liker IDs. */
+  getCommentsForViewer(mediaId: string, viewerId?: string) {
+    let aliasSet: Set<string> | undefined;
+    if (viewerId && viewerId !== 'usr_anonymous') {
+      const resolvedId = this.resolveCanonicalUserId(viewerId);
+      aliasSet = this.getUserAliasIds(this.findUserByIdentifier(resolvedId), resolvedId);
+    }
+    return this.getComments(mediaId).map(comment => this.presentComment(comment, aliasSet));
+  }
+
+  presentComment(comment: Comment, viewerAliases?: Set<string>) {
+    const { likedBy, ...rest } = comment;
+    const likers = Array.isArray(likedBy) ? likedBy : [];
+    const isLiked = !!viewerAliases && likers.some(id => viewerAliases.has(String(id).toLowerCase()));
+    return { ...rest, likesCount: likers.length, likes: likers.length, isLiked, likedByMe: isLiked };
   }
 
   deleteComment(commentId: string, userId?: string, isAdmin: boolean = false): boolean {

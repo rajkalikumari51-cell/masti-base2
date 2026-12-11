@@ -256,6 +256,7 @@ export const ConnectHub: React.FC = () => {
 - Watch Telemetry (personalizes feed): POST ${currentBaseUrl}/api/v1/social/watch { mediaId, viewerId, watchTimeSec, durationSec, completionRate, replayed, skipped } (skipped: true if <2s)
 - Like: POST ${currentBaseUrl}/api/v1/social/like { mediaId, userId, userName }
 - Comments: GET ${currentBaseUrl}/api/v1/social/comments/:mediaId | POST ${currentBaseUrl}/api/v1/social/comment { mediaId, userId, userName, userAvatar, comment }
+- Comment Like: POST ${currentBaseUrl}/api/v1/social/comment/:commentId/like { userId } toggles and returns { liked, likesCount }; every comment from GET carries likesCount & isLiked (pass ?userId=<id>). Never keep comment likes only on the device.
 - Follow/Unfollow: POST ${currentBaseUrl}/api/v1/social/follow { followerId, followingId } | Lists (auth required): GET /api/v1/social/followers/:userId & /following/:userId
 - Bookmark/Save: POST ${currentBaseUrl}/api/v1/social/bookmark { mediaId, userId } | List: GET ${currentBaseUrl}/api/v1/social/bookmarks/:emailOrId
 - Share: POST ${currentBaseUrl}/api/v1/social/share { mediaId, userId, platform }

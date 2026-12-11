@@ -51,3 +51,4 @@ use the editor.
 - Never copy inline (`data:`) pictures into notifications or other per-event records; store the actor ID and resolve the picture on read, because the whole `app_state` snapshot is loaded on every request and each copy slows all API calls.
 - Treat an `ADMIN_API_KEY` shorter than 16 characters as unset everywhere, so a truncated secret can never become the owner's master key.
 - Follower/following list routes are readable by any signed-in user; non-owner viewers receive entries through `toPublicFollowEntry` (public profile fields only, email-like values scrubbed), because profile counts are public and other apps list them on every profile.
+- Store comment likes on the comment record (`likedBy`) and expose only `likesCount`/`isLiked` per viewer through `presentComment`, so likes persist across devices without leaking liker IDs.

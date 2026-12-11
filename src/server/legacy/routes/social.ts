@@ -477,10 +477,11 @@ router.post(['/comment', '/comments'], authenticate, (req: AuthenticatedRequest,
     const comment = db.addComment(mediaId, userId, userName, commentText, userAvatar);
     const allComments = db.getComments(mediaId);
 
+    const presented = db.presentComment(comment);
     return res.status(201).json({
       success: true,
-      comment,
-      data: comment,
+      comment: presented,
+      data: presented,
       commentsCount: allComments.length,
       message: 'Comment posted successfully'
     });
@@ -497,7 +498,8 @@ router.get(['/comment/:mediaId', '/comments/:mediaId'], optionalAuth, (req: Auth
     if (media && !canAccessMedia(media, req.user)) {
       return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
     }
-    const comments = db.getComments(mediaId);
+    const viewerId = req.user ? getRequester(req).userId : undefined;
+    const comments = db.getCommentsForViewer(mediaId, viewerId);
     return res.json({
       success: true,
       mediaId,
@@ -510,6 +512,56 @@ router.get(['/comment/:mediaId', '/comments/:mediaId'], optionalAuth, (req: Auth
     return res.status(500).json({ success: false, error: err.message || 'Failed to get comments' });
   }
 });
+
+// Like / unlike a comment. POST toggles (or honours body.liked / body.action), DELETE always unlikes.
+const handleCommentLike = (forced?: boolean) => (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { commentId } = req.params;
+    const { userId } = getRequester(req);
+    if (!userId || userId === 'usr_anonymous') {
+      return res.status(401).json({ success: false, error: 'Sign in to like a comment' });
+    }
+    const existing = db.getComments().find((c) => c.id === commentId);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Comment not found' });
+    }
+    const media = db.getMediaById(existing.mediaId);
+    if (media && !canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
+
+    let desired = forced;
+    if (desired === undefined) {
+      const body = req.body || {};
+      const flag = body.liked ?? body.isLiked ?? body.like;
+      if (typeof flag === 'boolean') desired = flag;
+      else if (flag === 'true' || flag === 'false') desired = flag === 'true';
+      else if (body.action === 'like') desired = true;
+      else if (body.action === 'unlike') desired = false;
+    }
+
+    const result = db.setCommentLike(commentId, userId, desired);
+    if (!result) {
+      return res.status(404).json({ success: false, error: 'Comment not found' });
+    }
+    const data = {
+      commentId,
+      mediaId: result.comment.mediaId,
+      liked: result.liked,
+      isLiked: result.liked,
+      likedByMe: result.liked,
+      likesCount: result.likesCount,
+      likes: result.likesCount,
+    };
+    return res.json({ success: true, ...data, data });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to like comment' });
+  }
+};
+
+router.post(['/comment/:commentId/like', '/comments/:commentId/like'], authenticate, handleCommentLike());
+router.delete(['/comment/:commentId/like', '/comments/:commentId/like'], authenticate, handleCommentLike(false));
+router.post(['/comment/:commentId/unlike', '/comments/:commentId/unlike'], authenticate, handleCommentLike(false));
 
 // Delete a comment
 router.delete(['/comment/:commentId', '/comments/:commentId'], authenticate, (req: AuthenticatedRequest, res: Response) => {

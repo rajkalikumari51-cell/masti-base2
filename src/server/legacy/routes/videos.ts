@@ -1236,7 +1236,7 @@ router.get('/social/videos/:videoId/comments', optionalAuth, (req: Authenticated
     if (video && !canAccessMedia(video, req.user)) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });
     }
-    const comments = db.getComments(req.params.videoId);
+    const comments = db.getCommentsForViewer(req.params.videoId, req.user ? getActingUser(req).id : undefined);
     return res.json({ success: true, count: comments.length, data: comments });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1269,11 +1269,46 @@ router.post('/social/videos/:videoId/comments', authenticate, (req: Authenticate
       (actor as any).avatarUrl
     );
 
-    return res.status(201).json({ success: true, data: comment });
+    return res.status(201).json({ success: true, data: db.presentComment(comment) });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
+
+// POST/DELETE /api/videos/social/comments/:commentId/like - Like or unlike a comment
+const handleVideoCommentLike = (forced?: boolean) => (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { commentId } = req.params;
+    const existing = db.getComments().find((c) => c.id === commentId);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Comment not found' });
+    }
+    const video = db.getMediaById(existing.mediaId);
+    if (video && !canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
+    const flag = req.body?.liked ?? req.body?.isLiked;
+    const desired = forced ?? (typeof flag === 'boolean' ? flag : undefined);
+    const result = db.setCommentLike(commentId, getActingUser(req).id, desired);
+    if (!result) {
+      return res.status(404).json({ success: false, error: 'Comment not found' });
+    }
+    const data = {
+      commentId,
+      mediaId: result.comment.mediaId,
+      liked: result.liked,
+      isLiked: result.liked,
+      likedByMe: result.liked,
+      likesCount: result.likesCount,
+      likes: result.likesCount,
+    };
+    return res.json({ success: true, ...data, data });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+router.post('/social/comments/:commentId/like', authenticate, handleVideoCommentLike());
+router.delete('/social/comments/:commentId/like', authenticate, handleVideoCommentLike(false));
 
 // DELETE /api/videos/social/comments/:commentId - Delete a comment
 router.delete('/social/comments/:commentId', authenticate, (req: AuthenticatedRequest, res: Response) => {

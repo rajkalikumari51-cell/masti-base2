@@ -180,6 +180,8 @@ export interface Comment {
   userAvatar?: string;
   text: string;
   replyToCommentId?: string;
+  /** Canonical user IDs that liked this comment. */
+  likedBy?: string[];
   createdAt: string;
 }
 

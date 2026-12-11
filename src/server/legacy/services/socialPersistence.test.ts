@@ -87,6 +87,23 @@ describe('social action persistence after reopening', () => {
     ]));
   });
 
+  it('keeps a comment like after reopening, separately for each user', () => {
+    let commentId = '';
+    runAndReload(() => {
+      commentId = db.addComment(MEDIA_ID, CREATOR_ID, 'Creator', 'Like me').id;
+      expect(db.setCommentLike(commentId, VIEWER_ID)).toMatchObject({ liked: true, likesCount: 1 });
+    }, () => {
+      const forViewer = db.getCommentsForViewer(MEDIA_ID, VIEWER_ID);
+      expect(forViewer[0]).toMatchObject({ id: commentId, likesCount: 1, isLiked: true });
+      expect(forViewer[0]).not.toHaveProperty('likedBy');
+      expect(db.getCommentsForViewer(MEDIA_ID, CREATOR_ID)[0]).toMatchObject({ likesCount: 1, isLiked: false });
+      expect(db.getCommentsForViewer(MEDIA_ID)[0]).toMatchObject({ likesCount: 1, isLiked: false });
+      // Liking twice never double counts; toggling again removes it.
+      expect(db.setCommentLike(commentId, VIEWER_ID, true)).toMatchObject({ liked: true, likesCount: 1 });
+      expect(db.setCommentLike(commentId, VIEWER_ID)).toMatchObject({ liked: false, likesCount: 0 });
+    });
+  });
+
   it('keeps a share record for the video', () => {
     const state = runAndReload(() => db.recordShare(MEDIA_ID, VIEWER_ID, 'direct'));
     expect(state.shares).toEqual(expect.arrayContaining([
