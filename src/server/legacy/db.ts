@@ -924,6 +924,9 @@ class Database {
       }
       for (const c of this.data.comments) {
         if (aliasSet.has(String(c.userId || '').toLowerCase())) c.userId = emailUser.id;
+        if (Array.isArray(c.likedBy) && c.likedBy.some(id => aliasSet.has(String(id).toLowerCase()))) {
+          c.likedBy = Array.from(new Set(c.likedBy.map(id => (aliasSet.has(String(id).toLowerCase()) ? emailUser.id : id))));
+        }
       }
       for (const f of this.data.follows) {
         if (aliasSet.has(String(f.followerId || '').toLowerCase())) f.followerId = emailUser.id;
@@ -1767,6 +1770,11 @@ class Database {
     this.data.likes = this.data.likes.filter(l => !matchesUser(l.userId) && !isRemovedMedia(l.mediaId));
     this.data.saves = (this.data.saves || []).filter(s => !matchesUser(s.userId) && !isRemovedMedia(s.mediaId));
     this.data.comments = (this.data.comments || []).filter(c => !matchesUser(c.userId) && !isRemovedMedia(c.mediaId));
+    for (const c of this.data.comments) {
+      if (Array.isArray(c.likedBy) && c.likedBy.some(id => matchesUser(id))) {
+        c.likedBy = c.likedBy.filter(id => !matchesUser(id));
+      }
+    }
     this.data.shares = (this.data.shares || []).filter(s => !matchesUser(s.userId) && !isRemovedMedia(s.mediaId));
     this.data.follows = this.data.follows.filter(f => !matchesUser(f.followerId) && !matchesUser(f.followingId));
     this.data.watch_history = (this.data.watch_history || []).filter(w => !matchesUser(w.userId) && !isRemovedMedia(w.mediaId));
