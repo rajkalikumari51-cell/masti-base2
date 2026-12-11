@@ -8,6 +8,46 @@ import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
 const router = Router();
 
+function buildAuthUserResponse(user: any) {
+  const synced = db.getUserSyncedProfile(user.id);
+  const syncedUser = synced?.user;
+  const monetization = synced?.monetization || db.getMonetizationData(user.id);
+  return {
+    synced,
+    user: {
+      id: user.id,
+      firebaseUid: user.firebaseUid,
+      username: user.username || syncedUser?.username || '',
+      name: user.name || syncedUser?.name || '',
+      email: user.email,
+      phoneNumber: user.phoneNumber,
+      authProvider: user.authProvider,
+      avatarUrl: (user as any).avatarUrl || syncedUser?.avatarUrl || '',
+      bio: (user as any).bio || syncedUser?.bio || '',
+      socialLinks: (user as any).socialLinks || syncedUser?.socialLinks || {},
+      role: user.role,
+      apiKey: user.apiKey,
+      followersCount: syncedUser?.followersCount ?? user.followersCount ?? 0,
+      followingCount: syncedUser?.followingCount ?? user.followingCount ?? 0,
+      postsCount: syncedUser?.postsCount ?? 0,
+      totalVideos: syncedUser?.totalUploads ?? 0,
+      totalLikes: syncedUser?.totalLikesReceived ?? 0,
+      totalComments: syncedUser?.totalCommentsReceived ?? 0,
+      totalShares: syncedUser?.totalSharesReceived ?? 0,
+      totalSaves: syncedUser?.totalSavesReceived ?? 0,
+      unreadNotificationsCount: synced?.unreadNotificationsCount ?? 0,
+      unreadChatsCount: synced?.unreadChatsCount ?? 0,
+      isVerified: Boolean(user.isVerified),
+      isMonetized: Boolean(monetization?.isEnabled),
+      monetizationStatus: monetization?.monetizationStatus || 'disabled',
+      walletBalance: Number(monetization?.walletBalance || 0),
+      privacySettings: user.privacySettings,
+      notificationSettings: user.notificationSettings,
+      createdAt: user.createdAt,
+    },
+  };
+}
+
 // Register new user (requires verified email flow — never mints unverified accounts or tokens)
 router.post('/register', (req, res) => {
   try {
@@ -98,17 +138,13 @@ router.post('/login', (req, res) => {
       { expiresIn: '365d' }
     );
 
+    const payload = buildAuthUserResponse(user);
     return res.json({
       success: true,
       message: 'Login successful',
       token,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        apiKey: user.apiKey
-      }
+      user: payload.user,
+      data: payload.synced
     });
   } catch (err: any) {
     console.error('Login error:', err);
@@ -165,6 +201,7 @@ router.post('/google', async (req, res) => {
       firebaseUid,
       email,
       emailVerified: verified.email_verified === true,
+      authProvider: 'google',
       name: verified.name || verified.display_name || req.body?.name,
       avatarUrl: verified.picture || verified.avatar_url,
       phoneNumber: verified.phone_number
@@ -176,21 +213,16 @@ router.post('/google', async (req, res) => {
       { expiresIn: '365d' }
     );
 
+    const payload = buildAuthUserResponse(user);
     return res.json({
       success: true,
       message: 'Google sign-in successful',
       token,
       user: {
-        id: user.id,
-        firebaseUid: user.firebaseUid,
-        name: user.name,
-        email: user.email,
-        phoneNumber: user.phoneNumber,
-        authProvider: user.authProvider || 'google',
-        role: user.role,
-        apiKey: user.apiKey,
-        createdAt: user.createdAt
-      }
+        ...payload.user,
+        authProvider: payload.user.authProvider || 'google',
+      },
+      data: payload.synced
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 401;
@@ -229,6 +261,7 @@ router.post('/phone', async (req, res) => {
       firebaseUid,
       email: phoneEmail,
       emailVerified: Boolean(verified.email && verified.email_verified === true),
+      authProvider: 'phone',
       name: req.body?.name || verified.name || `User ${cleanPhone.slice(-4)}`,
       phoneNumber: cleanPhone
     });
@@ -239,21 +272,17 @@ router.post('/phone', async (req, res) => {
       { expiresIn: '365d' }
     );
 
+    const payload = buildAuthUserResponse(user);
     return res.json({
       success: true,
       message: 'Phone login successful',
       token,
       user: {
-        id: user.id,
-        firebaseUid: user.firebaseUid,
-        name: user.name,
-        email: user.email,
-        phoneNumber: user.phoneNumber || cleanPhone,
+        ...payload.user,
+        phoneNumber: payload.user.phoneNumber || cleanPhone,
         authProvider: 'phone',
-        role: user.role,
-        apiKey: user.apiKey,
-        createdAt: user.createdAt
-      }
+      },
+      data: payload.synced
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 401;
@@ -326,7 +355,11 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
     }
 
     const displayName = name || verifiedName || cleanEmail.split('@')[0];
-    const effectiveAvatar = avatarUrl !== undefined ? avatarUrl : (userAvatar !== undefined ? userAvatar : verifiedAvatar);
+    const explicitBodyAvatar = avatarUrl !== undefined ? avatarUrl : userAvatar;
+    const effectiveAvatar =
+      existingTarget && ((existingTarget as any).avatarUrl || existingTarget.role === 'admin' || (existingTarget as any).customAvatarLocked)
+        ? undefined
+        : (explicitBodyAvatar !== undefined ? explicitBodyAvatar : verifiedAvatar);
     const user = verifiedUid
       ? db.createUserWithFirebase({
           firebaseUid: verifiedUid,
@@ -348,34 +381,22 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
       socialLinks,
       followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
       followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
+      preserveExistingAvatar: true,
     });
 
-    const synced = db.getUserSyncedProfile(user.id);
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       getJwtSecret(),
       { expiresIn: '365d' }
     );
 
+    const payload = buildAuthUserResponse(user);
     return res.json({
       success: true,
       message: 'User authenticated and synced by email with Masti Bash Cloud',
       token,
-      user: {
-        id: user.id,
-        username: user.username,
-        name: user.name,
-        email: user.email,
-        phoneNumber: user.phoneNumber,
-        avatarUrl: (user as any).avatarUrl || '',
-        bio: (user as any).bio || '',
-        socialLinks: (user as any).socialLinks || {},
-        followersCount: synced.user.followersCount,
-        followingCount: synced.user.followingCount,
-        role: user.role,
-        apiKey: user.apiKey,
-        createdAt: user.createdAt
-      }
+      data: payload.synced,
+      user: payload.user
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 500;
@@ -411,6 +432,7 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
       socialLinks,
       followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
       followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
+      preserveExistingAvatar: true,
     });
     return res.json({ success: true, data: synced, user: synced.user });
   }
@@ -438,24 +460,15 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
     socialLinks,
     followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
     followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
+    preserveExistingAvatar: true,
   });
   const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, getJwtSecret(), { expiresIn: '365d' });
+  const payload = buildAuthUserResponse(user);
   return res.json({
     success: true,
     token,
-    data: synced,
-    user: {
-      id: user.id,
-      username: user.username,
-      name: user.name,
-      email: user.email,
-      avatarUrl: (user as any).avatarUrl || '',
-      bio: (user as any).bio || '',
-      socialLinks: (user as any).socialLinks || {},
-      followersCount: synced.user.followersCount,
-      followingCount: synced.user.followingCount,
-      apiKey: user.apiKey
-    }
+    data: payload.synced,
+    user: payload.user
   });
 });
 
@@ -528,60 +541,48 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
     }
 
     const effectiveUid = targetUid || `fb_${(targetEmail || '').replace(/[^a-zA-Z0-9]/g, '_')}`;
-    const existingBeforeSync = targetEmail ? db.findUserByEmail(String(targetEmail).trim().toLowerCase()) : undefined;
+    const existingBeforeSync =
+      (targetEmail ? db.findUserByEmail(String(targetEmail).trim().toLowerCase()) : undefined) ||
+      (targetPhone ? db.findUserByPhone(String(targetPhone).trim()) : undefined);
     const wasRecoveredFromDeletedFirebase = Boolean(
       existingBeforeSync &&
-      hasVerifiedEmail &&
+      (hasVerifiedEmail || existingBeforeSync.phoneNumber) &&
       existingBeforeSync.firebaseUid &&
       existingBeforeSync.firebaseUid !== effectiveUid
     );
+
+    const safeIncomingAvatar =
+      existingBeforeSync && ((existingBeforeSync as any).avatarUrl || existingBeforeSync.role === 'admin' || (existingBeforeSync as any).customAvatarLocked)
+        ? undefined
+        : targetAvatar;
 
     const user = db.createUserWithFirebase({
       firebaseUid: effectiveUid,
       email: targetEmail,
       emailVerified: hasVerifiedEmail,
       name: targetName,
-      avatarUrl: targetAvatar,
+      avatarUrl: safeIncomingAvatar,
       phoneNumber: targetPhone,
       username: targetUsername
     });
 
-    const synced = db.getUserSyncedProfile(user.id);
     const authToken = jwt.sign(
       { id: user.id, firebaseUid: user.firebaseUid, email: user.email, role: user.role },
       getJwtSecret(),
       { expiresIn: '365d' }
     );
 
+    const payload = buildAuthUserResponse(user);
     return res.json({
       success: true,
-      recoveredAccount: wasRecoveredFromDeletedFirebase,
+      recoveredAccount: wasRecoveredFromDeletedFirebase || Boolean(existingBeforeSync),
       message: wasRecoveredFromDeletedFirebase
         ? 'Welcome back! Your Firebase login was re-linked and all existing MastiBase data was recovered.'
         : 'Firebase user authenticated and mapped to permanent MastiBase identity',
       token: authToken,
       mastiBaseUserId: user.id,
-      user: {
-        id: user.id,
-        firebaseUid: user.firebaseUid,
-        username: user.username,
-        name: user.name,
-        email: user.email,
-        phoneNumber: user.phoneNumber,
-        avatarUrl: (user as any).avatarUrl || '',
-        bio: (user as any).bio || '',
-        socialLinks: (user as any).socialLinks || {},
-        role: user.role,
-        apiKey: user.apiKey,
-        followersCount: synced?.user?.followersCount ?? user.followersCount ?? 0,
-        followingCount: synced?.user?.followingCount ?? user.followingCount ?? 0,
-        totalLikes: synced?.user?.totalLikesReceived ?? user.totalLikes ?? 0,
-        totalVideos: synced?.user?.totalUploads ?? user.totalVideos ?? 0,
-        isVerified: user.isVerified || false,
-        privacySettings: user.privacySettings,
-        notificationSettings: user.notificationSettings,
-        createdAt: user.createdAt
-      }
+      data: payload.synced,
+      user: payload.user
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 500;
@@ -618,43 +619,17 @@ router.get('/quick-key', authenticate, (req: AuthenticatedRequest, res: Response
   });
 });
 
-// Get current user profile
-router.get('/me', authenticate, (req: AuthenticatedRequest, res: Response) => {
+// Get current user profile & full recovered data
+router.get(['/me', '/profile'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   if (!req.user) {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
-  const synced = db.getUserSyncedProfile(req.user.id);
-  const syncedUser = synced?.user;
-
+  const payload = buildAuthUserResponse(req.user);
   return res.json({
     success: true,
-    user: {
-      id: req.user.id,
-      firebaseUid: req.user.firebaseUid,
-      username: req.user.username,
-      name: req.user.name,
-      email: req.user.email,
-      phoneNumber: req.user.phoneNumber,
-      authProvider: req.user.authProvider,
-      avatarUrl: (req.user as any).avatarUrl || '',
-      bio: (req.user as any).bio || '',
-      socialLinks: (req.user as any).socialLinks || {},
-      role: req.user.role,
-      apiKey: req.user.apiKey,
-      followersCount: syncedUser?.followersCount ?? req.user.followersCount ?? 0,
-      followingCount: syncedUser?.followingCount ?? req.user.followingCount ?? 0,
-      postsCount: syncedUser?.postsCount ?? 0,
-      totalVideos: syncedUser?.totalUploads ?? 0,
-      totalLikes: syncedUser?.totalLikesReceived ?? 0,
-      totalComments: syncedUser?.totalCommentsReceived ?? 0,
-      totalShares: syncedUser?.totalSharesReceived ?? 0,
-      totalSaves: syncedUser?.totalSavesReceived ?? 0,
-      isVerified: req.user.isVerified || false,
-      privacySettings: req.user.privacySettings,
-      notificationSettings: req.user.notificationSettings,
-      createdAt: req.user.createdAt
-    }
+    data: payload.synced,
+    user: payload.user
   });
 });
 

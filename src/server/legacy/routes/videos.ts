@@ -129,22 +129,44 @@ const getActingUser = (req: AuthenticatedRequest) => {
       req.body?.gmail
     ) as string | undefined;
 
-    if (suppliedActor || req.body?.userEmail || req.body?.email || req.headers['x-user-email']) {
-      const emailCandidate =
-        req.body?.userEmail ||
-        req.body?.email ||
-        (req.headers['x-user-email'] as string | undefined) ||
-        (suppliedActor && suppliedActor.includes('@') ? suppliedActor : undefined) ||
-        req.body?.gmailAddress ||
-        req.body?.gmail;
+    const emailCandidate = (
+      req.body?.userEmail ||
+      req.body?.email ||
+      req.query?.userEmail ||
+      req.query?.email ||
+      (req.headers['x-user-email'] as string | undefined) ||
+      (suppliedActor && String(suppliedActor).includes('@') ? String(suppliedActor) : undefined) ||
+      req.body?.gmailAddress ||
+      req.body?.gmail
+    ) as string | undefined;
+
+    if (suppliedActor || emailCandidate) {
       const existingById = suppliedActor ? db.findUserByIdentifier(String(suppliedActor)) : undefined;
-      const ensured = existingById || db.resolveOrSyncActor({
-        userId: suppliedActor,
-        firebaseUid: (req.body?.firebaseUid || req.body?.uid) as string | undefined,
-        userName: req.body?.userName || req.body?.originalName || req.body?.accountHolderName || req.body?.name || (req.headers['x-user-name'] as string),
-        userAvatar: req.body?.userAvatar || req.body?.avatarUrl,
-        email: emailCandidate
-      });
+      const existingByEmail = emailCandidate ? db.findUserByEmail(String(emailCandidate)) : undefined;
+
+      // Only unify if existingById is missing or has a placeholder email and emailCandidate points to the real owner account
+      const shouldResolveOrSync =
+        !existingById ||
+        Boolean(
+          existingByEmail &&
+          existingById.id !== existingByEmail.id &&
+          (!existingById.email ||
+            existingById.email.endsWith('@users.mastibase.app') ||
+            existingById.email.endsWith('@mastiapp.io') ||
+            existingById.email.endsWith('@firebase.mastibash.io') ||
+            existingById.email.endsWith('@mastibash.local'))
+        );
+
+      const ensured = shouldResolveOrSync
+        ? db.resolveOrSyncActor({
+            userId: suppliedActor ? String(suppliedActor) : undefined,
+            firebaseUid: (req.body?.firebaseUid || req.body?.uid) as string | undefined,
+            userName: req.body?.userName || req.body?.originalName || req.body?.accountHolderName || req.body?.name || (req.headers['x-user-name'] as string),
+            userAvatar: req.body?.userAvatar || req.body?.avatarUrl,
+            email: emailCandidate
+          })
+        : existingById;
+
       if (ensured && (ensured.role !== 'admin' || ensured.id === req.user!.id)) {
         return ensured;
       }
@@ -1580,15 +1602,203 @@ router.post('/social/live/:videoId/count', authenticate, (req: AuthenticatedRequ
 });
 
 // ==========================================
-// 9. NOTIFICATIONS
+// 9. NOTIFICATIONS (Strictly Owner-Isolated & Persistent Until Deleted)
 // ==========================================
+
+const ALLOWED_VIDEO_NOTIF_TYPES = new Set([
+  'like',
+  'comment',
+  'follow',
+  'share',
+  'chat',
+  'monetization',
+  'system',
+  'save',
+  'video_call',
+  'audio_call',
+]);
+
+function resolveNotificationOwnerId(req: AuthenticatedRequest): string {
+  if (canAdminDelegate(req)) {
+    const rawId = (
+      req.query?.userId ||
+      req.query?.uid ||
+      req.query?.firebaseUid ||
+      req.headers['x-user-id'] ||
+      req.query?.userEmail ||
+      req.query?.email ||
+      req.headers['x-user-email']
+    ) as string | undefined;
+    const rawEmail = (
+      req.query?.userEmail ||
+      req.query?.email ||
+      req.headers['x-user-email'] ||
+      (rawId && String(rawId).includes('@') ? String(rawId) : undefined)
+    ) as string | undefined;
+
+    if (rawId || rawEmail) {
+      const existing =
+        (rawId ? db.findUserByIdentifier(String(rawId)) : undefined) ||
+        (rawEmail ? db.findUserByEmail(String(rawEmail)) : undefined);
+      if (existing) {
+        if (existing.role === 'admin' && existing.id !== req.user!.id) {
+          return req.user!.id;
+        }
+        return existing.id;
+      }
+      return String(rawId || rawEmail).trim();
+    }
+  }
+  return req.user!.id;
+}
 
 router.get('/social/notifications', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const actor = getActingUser(req);
-    const notifs = db.getUserNotifications(actor.id);
-    const unreadCount = db.getUnreadNotificationsCount(actor.id);
-    return res.json({ success: true, unreadCount, count: notifs.length, data: notifs });
+    const ownerId = resolveNotificationOwnerId(req);
+    const baseUrl = getTrustedBaseUrl(req);
+    const notifs = db.getUserNotifications(ownerId, baseUrl);
+    const unreadCount = db.getUnreadNotificationsCount(ownerId);
+    return res.json({ success: true, userId: ownerId, ownerId, unreadCount, count: notifs.length, data: notifs });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post(['/social/notifications', '/social/notifications/create', '/social/notifications/push'], authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const body = req.body || {};
+    const canDelegate = canAdminDelegate(req);
+
+    const rawTargetId = (
+      body.recipientId ||
+      body.targetUserId ||
+      body.userId ||
+      body.uid ||
+      body.firebaseUid ||
+      (canDelegate ? req.headers['x-user-id'] : undefined)
+    ) as string | undefined;
+    const rawTargetEmail = (
+      body.recipientEmail ||
+      body.userEmail ||
+      body.email ||
+      (rawTargetId && String(rawTargetId).includes('@') ? rawTargetId : undefined) ||
+      (canDelegate ? req.headers['x-user-email'] : undefined)
+    ) as string | undefined;
+    const rawTargetFbUid = (body.firebaseUid || body.uid) as string | undefined;
+
+    if (!canDelegate && req.user!.role !== 'admin' && (rawTargetId || rawTargetEmail || rawTargetFbUid)) {
+      const isSelf = db.isSelfTarget(req.user, {
+        id: rawTargetId,
+        userId: rawTargetId,
+        email: rawTargetEmail,
+        firebaseUid: rawTargetFbUid,
+      });
+      if (!isSelf) {
+        return res.status(403).json({ success: false, error: 'Access denied' });
+      }
+    }
+
+    const rawType = String(body.type || '').trim().toLowerCase();
+    const notifType = ALLOWED_VIDEO_NOTIF_TYPES.has(rawType) ? (rawType as any) : 'system';
+    const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
+    const cleanMessage = typeof body.message === 'string' ? body.message.trim() : (typeof body.body === 'string' ? body.body.trim() : '');
+    const finalTitle = cleanTitle || (cleanMessage ? `${notifType.replace('_', ' ').toUpperCase()} Notification` : '');
+    const finalMessage = cleanMessage || cleanTitle;
+
+    if (!finalTitle && !finalMessage) {
+      return res.status(400).json({ success: false, error: 'Notification title or message is required' });
+    }
+
+    let targetId = req.user!.id;
+    let targetEmail = req.user!.email;
+    let targetFbUid = req.user!.firebaseUid;
+    let targetName = req.user!.name;
+
+    if (canDelegate && (rawTargetId || rawTargetEmail || rawTargetFbUid)) {
+      let targetUser =
+        (rawTargetId ? db.findUserByIdentifier(String(rawTargetId)) : undefined) ||
+        (rawTargetFbUid ? (db.findUserByFirebaseUid(String(rawTargetFbUid)) || db.findUserByIdentifier(String(rawTargetFbUid))) : undefined) ||
+        (rawTargetEmail ? db.findUserByEmail(String(rawTargetEmail)) : undefined);
+      if (!targetUser && (rawTargetEmail || rawTargetFbUid)) {
+        targetUser = db.resolveOrSyncActor({
+          userId: rawTargetId ? String(rawTargetId) : undefined,
+          firebaseUid: rawTargetFbUid ? String(rawTargetFbUid) : undefined,
+          email: rawTargetEmail ? String(rawTargetEmail) : undefined,
+          userName: body.recipientName || body.userName,
+        });
+      }
+      targetId = targetUser?.id || String(rawTargetId || rawTargetEmail || rawTargetFbUid).trim();
+      targetEmail = rawTargetEmail || targetUser?.email || '';
+      targetFbUid = rawTargetFbUid || targetUser?.firebaseUid;
+      targetName = body.recipientName || body.userName || targetUser?.name || 'Masti User';
+    }
+
+    let actorId = req.user!.id;
+    let actorName = (body.actorName || body.senderName || req.user!.name || 'Masti User') as string;
+    let actorAvatar: string | undefined = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
+    if (canDelegate) {
+      const explicitActorId = (body.actorId || body.senderId || body.fromUserId || body.actorEmail || body.senderEmail) as string | undefined;
+      if (explicitActorId) {
+        const cleanExplicit = String(explicitActorId).trim();
+        const actorUser = db.findUserByIdentifier(cleanExplicit);
+        const isAdminAlias =
+          ['admin', 'masti_admin', 'usr_rajkali_owner', 'masti_payout_bot', 'masti_challenge_bot', 'usr_masti_video_system'].includes(cleanExplicit.toLowerCase()) ||
+          actorUser?.role === 'admin' ||
+          db.isSelfTarget(req.user, cleanExplicit);
+
+        if (isAdminAlias) {
+          const adminActor = (actorUser?.role === 'admin' ? actorUser : undefined) || req.user!;
+          actorId = adminActor.id;
+          actorName = (body.actorName || body.senderName || adminActor.name || 'Masti Admin') as string;
+          actorAvatar = (body.actorAvatar || (adminActor as any)?.avatarUrl) as string | undefined;
+        } else {
+          actorId = actorUser?.id || cleanExplicit;
+          actorName = (body.actorName || body.senderName || actorUser?.name || 'Masti User') as string;
+          actorAvatar = (body.actorAvatar || (actorUser as any)?.avatarUrl) as string | undefined;
+        }
+      } else {
+        const rawActorName = String(body.actorName || body.senderName || '').trim();
+        const isAdminNamed =
+          !rawActorName ||
+          rawActorName.toLowerCase() === 'admin' ||
+          rawActorName.toLowerCase().includes('admin') ||
+          rawActorName.toLowerCase() === 'masti video' ||
+          rawActorName.toLowerCase() === 'masti bash' ||
+          rawActorName.toLowerCase() === 'mastibase';
+
+        if (isAdminNamed || notifType === 'system' || notifType === 'monetization') {
+          actorId = req.user!.id;
+          actorName = rawActorName || req.user!.name || 'Masti Admin';
+          actorAvatar = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
+        } else {
+          actorId = 'usr_masti_video_system';
+          actorName = rawActorName;
+          actorAvatar = body.actorAvatar as string | undefined;
+        }
+      }
+    }
+
+    const notif = db.createNotification({
+      userId: targetId,
+      userEmail: targetEmail,
+      firebaseUid: targetFbUid,
+      userName: targetName,
+      actorId,
+      actorName,
+      actorAvatar,
+      type: notifType,
+      title: finalTitle,
+      message: finalMessage,
+      mediaId: body.mediaId,
+      mediaThumbnail: body.mediaThumbnail,
+    });
+
+    if (!notif) {
+      return res.status(400).json({ success: false, error: 'Could not save notification' });
+    }
+    const baseUrl = getTrustedBaseUrl(req);
+    const presented = db.presentNotification(notif, baseUrl);
+    return res.status(201).json({ success: true, userId: presented.userId, ownerId: presented.ownerId || presented.userId, data: presented });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1596,8 +1806,8 @@ router.get('/social/notifications', authenticate, (req: AuthenticatedRequest, re
 
 router.post('/social/notifications/read/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const actor = getActingUser(req);
-    const updated = db.markNotificationRead(req.params.id, actor.id);
+    const ownerId = resolveNotificationOwnerId(req);
+    const updated = db.markNotificationRead(req.params.id, ownerId);
     return res.json({ success: updated });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1606,9 +1816,32 @@ router.post('/social/notifications/read/:id', authenticate, (req: AuthenticatedR
 
 router.post('/social/notifications/read-all', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const actor = getActingUser(req);
-    const updated = db.markAllNotificationsRead(actor.id);
+    const ownerId = resolveNotificationOwnerId(req);
+    const updated = db.markAllNotificationsRead(ownerId);
     return res.json({ success: true, updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/social/notifications/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const ownerId = resolveNotificationOwnerId(req);
+    const deleted = db.deleteNotification(req.params.id, ownerId);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Notification not found or access denied' });
+    }
+    return res.json({ success: true, message: 'Notification deleted successfully' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.delete('/social/notifications', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const ownerId = resolveNotificationOwnerId(req);
+    db.clearNotifications(ownerId);
+    return res.json({ success: true, message: 'Notifications cleared successfully' });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
