@@ -375,6 +375,50 @@ class Database {
     this.isLoaded = true;
   }
 
+  private sanitizeAvatarUrl(raw?: string): string {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean) return '';
+    if (/dicebear\.com/i.test(clean) && /\/bottts/i.test(clean)) {
+      return '';
+    }
+    return clean;
+  }
+
+  private isSyntheticFakeIdentifier(raw?: string): boolean {
+    const id = String(raw || '').trim().toLowerCase();
+    if (!id) return false;
+    if (
+      id === 'usr_anonymous' ||
+      id === 'anonymous' ||
+      id === 'guest' ||
+      id === 'bot' ||
+      id === 'fake' ||
+      id === 'sample' ||
+      id === 'demo' ||
+      id === 'masti_payout_bot' ||
+      id === 'masti_challenge_bot' ||
+      id === 'masti_creator_99' ||
+      id === 'usr_masti_creator_1' ||
+      id === 'usr_masti_video_system' ||
+      id === 'masti_admin' ||
+      id === 'admin'
+    ) {
+      return true;
+    }
+    return (
+      id.startsWith('usr_sample_') ||
+      id.startsWith('usr_bot_') ||
+      id.startsWith('bot_') ||
+      id.startsWith('usr_fake_') ||
+      id.startsWith('fake_') ||
+      id.startsWith('usr_demo_') ||
+      id.startsWith('demo_user') ||
+      id.startsWith('guest_') ||
+      id.startsWith('anonymous_') ||
+      id.startsWith('pay_sample')
+    );
+  }
+
   purgeAllFakeUsersAndMedia(): { removedUsers: number; remainingUsers: number; removedMedia: number } {
     const fakeEmails = new Set([
       'admin@mastibash.io',
@@ -400,7 +444,11 @@ class Database {
       'usr_priya_dance',
       'usr_deepak_vlogs',
       'usr_amit_comedy',
-      'usr_sample_rahul'
+      'usr_sample_rahul',
+      'usr_masti_creator_1',
+      'masti_creator_99',
+      'masti_payout_bot',
+      'masti_challenge_bot'
     ];
 
     const initialUserCount = this.data.users.length;
@@ -408,14 +456,32 @@ class Database {
     const removedFakeUserIds = new Set<string>();
     let changed = false;
 
-    // Filter out ONLY the explicitly seeded fake demo users (preserve all real Masti Video App users)
+    const mediaOwnerIds = new Set(this.data.media_files.map(m => String(m.userId || '').toLowerCase()));
+    const payoutOwnerIds = new Set((this.data.payouts || []).map(p => String(p.userId || '').toLowerCase()));
+
+    // Filter out seeded fake/bot/sample accounts while preserving all real Masti Video App users
     this.data.users = this.data.users.filter(u => {
       const emailLower = (u.email || '').toLowerCase();
-      const isFakeId = fakeIds.some(id => u.id === id);
-      const isFakeEmail = fakeEmails.has(emailLower);
-      if (isFakeId || isFakeEmail) {
+      const idLower = (u.id || '').toLowerCase();
+      const avatarLower = String((u as any).avatarUrl || '').toLowerCase();
+      const isFakeId = fakeIds.some(id => u.id === id) || this.isSyntheticFakeIdentifier(u.id);
+      const isFakeEmail = fakeEmails.has(emailLower) || emailLower.endsWith('@mastiapp.io') || emailLower.endsWith('@mastibash.io');
+      const isBotAvatarPlaceholder =
+        u.role !== 'admin' &&
+        !u.emailVerified &&
+        avatarLower.includes('dicebear.com') &&
+        avatarLower.includes('/bottts') &&
+        !mediaOwnerIds.has(idLower) &&
+        !payoutOwnerIds.has(idLower) &&
+        Number((u as any)?.monetizationSettings?.walletBalance || 0) <= 0;
+      if (isFakeId || isFakeEmail || isBotAvatarPlaceholder) {
         if (u.id) removedFakeUserIds.add(u.id);
         return false;
+      }
+      const cleanDp = this.sanitizeAvatarUrl((u as any).avatarUrl);
+      if (cleanDp !== ((u as any).avatarUrl || '')) {
+        (u as any).avatarUrl = cleanDp;
+        changed = true;
       }
       return true;
     });
@@ -675,6 +741,63 @@ class Database {
     return trimmed;
   }
 
+  private isPlaceholderEmail(email?: string): boolean {
+    const clean = String(email || '').trim().toLowerCase();
+    if (!clean) return true;
+    return (
+      clean.endsWith('@users.mastibase.app') ||
+      clean.endsWith('@mastiapp.io') ||
+      clean.endsWith('@firebase.mastibash.io') ||
+      clean.endsWith('@mastibash.local')
+    );
+  }
+
+  private isIdentifierOwnedByAnotherUser(identifier: string, currentUserId: string): boolean {
+    const clean = String(identifier || '').trim().toLowerCase();
+    if (!clean || clean === 'usr_anonymous' || clean === 'anonymous') return false;
+    return this.data.users.some(u => {
+      if (u.id === currentUserId) return false;
+      if (u.id.toLowerCase() === clean) return true;
+      if (u.firebaseUid && u.firebaseUid.toLowerCase() === clean) return true;
+      if (u.email && u.email.toLowerCase() === clean) return true;
+      if (Array.isArray((u as any).previousIds) && (u as any).previousIds.some((pid: string) => String(pid).toLowerCase() === clean)) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  private getStrictNotificationOwnerAliases(user?: User, fallbackIdentifier?: string): Set<string> {
+    const aliases = new Set<string>();
+    const add = (val?: string) => {
+      const clean = String(val || '').trim().toLowerCase();
+      if (clean && clean !== 'usr_anonymous' && clean !== 'anonymous') {
+        aliases.add(clean);
+      }
+    };
+    if (user) {
+      add(user.id);
+      add(user.firebaseUid);
+      add(user.email);
+      if (Array.isArray((user as any).previousIds)) {
+        for (const pid of (user as any).previousIds) {
+          add(pid);
+        }
+      }
+      // Include fallbackIdentifier ONLY if it does not belong to a different user
+      if (fallbackIdentifier && !this.isIdentifierOwnedByAnotherUser(fallbackIdentifier, user.id)) {
+        const cleanFallback = String(fallbackIdentifier).trim().toLowerCase();
+        // Never allow non-unique username fallback to match another user's notifications
+        if (cleanFallback !== this.normalizeUsername(user.username)) {
+          add(cleanFallback);
+        }
+      }
+    } else {
+      add(fallbackIdentifier);
+    }
+    return aliases;
+  }
+
   private getUserAliasIds(user?: User, fallbackIdentifier?: string): Set<string> {
     const aliases = new Set<string>();
     const add = (val?: string) => {
@@ -799,7 +922,17 @@ class Database {
     const existingById = rawId ? this.findUserByIdentifier(rawId) : undefined;
     const existingByFb = rawFbUid ? (this.findUserByFirebaseUid(rawFbUid) || this.findUserByIdentifier(rawFbUid)) : undefined;
     const existingByEmail = rawEmail ? this.findUserByEmail(rawEmail) : undefined;
-    const existing = existingByEmail || existingById || existingByFb;
+
+    // Never merge or link two distinct accounts that own separate real emails or separate Firebase UIDs
+    let existing = existingByEmail || existingById || existingByFb;
+    if (existingByEmail && existingById && existingByEmail.id !== existingById.id) {
+      const idHasRealEmail = !this.isPlaceholderEmail(existingById.email) && existingById.email?.toLowerCase() !== rawEmail;
+      const fbConflict = Boolean(existingByEmail.firebaseUid && existingById.firebaseUid && existingByEmail.firebaseUid !== existingById.firebaseUid);
+      if (idHasRealEmail || fbConflict) {
+        // Respect explicit rawId identity if it already belongs to a real distinct user; do not mix accounts
+        existing = existingById;
+      }
+    }
 
     const genericNames = new Set(['masti user', 'masti creator', 'masti app creator', 'creator', 'user', 'someone', 'a fan']);
     const incomingName = params.userName ? String(params.userName).trim() : '';
@@ -808,7 +941,13 @@ class Database {
     if (existing) {
       let updated = false;
       const aliasIdsToLink = [rawId, rawFbUid].filter(
-        v => v && v !== 'usr_anonymous' && v !== 'anonymous' && !v.includes('@') && v.toLowerCase() !== existing.id.toLowerCase()
+        v =>
+          v &&
+          v !== 'usr_anonymous' &&
+          v !== 'anonymous' &&
+          !v.includes('@') &&
+          v.toLowerCase() !== existing!.id.toLowerCase() &&
+          !this.isIdentifierOwnedByAnotherUser(v, existing!.id)
       );
       for (const aliasId of aliasIdsToLink) {
         if (!existing.firebaseUid) {
@@ -825,11 +964,12 @@ class Database {
         existing.name = incomingName;
         updated = true;
       }
-      if (params.userAvatar && !existing.avatarUrl) {
-        existing.avatarUrl = String(params.userAvatar).trim();
+      const cleanIncomingDp = this.sanitizeAvatarUrl(params.userAvatar);
+      if (cleanIncomingDp && !existing.avatarUrl) {
+        existing.avatarUrl = cleanIncomingDp;
         updated = true;
       }
-      if (rawEmail && existing.email && (existing.email.endsWith('@mastiapp.io') || existing.email.endsWith('@users.mastibase.app') || existing.email.endsWith('@firebase.mastibash.io'))) {
+      if (rawEmail && existing.email && this.isPlaceholderEmail(existing.email) && !this.findUserByEmail(rawEmail)) {
         existing.email = rawEmail;
         updated = true;
       }
@@ -840,11 +980,16 @@ class Database {
       return existing;
     }
 
-    if ((!rawId || rawId === 'usr_anonymous' || rawId === 'anonymous') && !rawFbUid && !rawEmail) {
+    if (
+      (!rawId || this.isSyntheticFakeIdentifier(rawId)) &&
+      !rawFbUid &&
+      !rawEmail
+    ) {
       return undefined;
     }
 
-    const effectiveId = (rawId && rawId !== 'usr_anonymous' && rawId !== 'anonymous' && !rawId.includes('@'))
+    const cleanAvatar = this.sanitizeAvatarUrl(params.userAvatar);
+    const effectiveId = (rawId && !this.isSyntheticFakeIdentifier(rawId) && !rawId.includes('@'))
       ? rawId
       : (rawFbUid || `usr_${uuidv4().slice(0, 8)}`);
     const fallbackEmail = rawEmail || `${effectiveId}@users.mastibase.app`;
@@ -855,7 +1000,7 @@ class Database {
       name: hasSpecificName ? incomingName : (rawEmail ? rawEmail.split('@')[0] : `Creator ${effectiveId.slice(-5)}`),
       username: rawEmail ? rawEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase() : effectiveId.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase(),
       email: fallbackEmail,
-      avatarUrl: params.userAvatar ? String(params.userAvatar).trim() : '',
+      avatarUrl: cleanAvatar,
       bio: params.bio ? String(params.bio).trim() : '',
       socialLinks: params.socialLinks && typeof params.socialLinks === 'object' ? params.socialLinks : {},
       followersCount: 0,
@@ -889,10 +1034,10 @@ class Database {
     userAvatar?: string;
   }): User | undefined {
     const cleanEmail = params.email && params.email.includes('@') ? params.email.trim().toLowerCase() : '';
-    const rawId = params.userId && params.userId !== 'usr_anonymous' && params.userId !== 'anonymous'
+    const rawId = params.userId && !this.isSyntheticFakeIdentifier(params.userId)
       ? String(params.userId).trim()
       : '';
-    const rawFbUid = params.firebaseUid && params.firebaseUid !== 'usr_anonymous'
+    const rawFbUid = params.firebaseUid && !this.isSyntheticFakeIdentifier(params.firebaseUid)
       ? String(params.firebaseUid).trim()
       : '';
 
@@ -900,7 +1045,13 @@ class Database {
     const idUser = (rawId ? this.findUserByIdentifier(rawId) : undefined) || (rawFbUid ? this.findUserByIdentifier(rawFbUid) : undefined);
 
     if (emailUser && idUser && emailUser.id !== idUser.id) {
-      // Unify split alias user into the primary email user so all counts stay in one owner account
+      const idHasRealEmail = !this.isPlaceholderEmail(idUser.email) && idUser.email?.toLowerCase() !== cleanEmail;
+      const fbConflict = Boolean(emailUser.firebaseUid && idUser.firebaseUid && emailUser.firebaseUid !== idUser.firebaseUid);
+      if (idHasRealEmail || fbConflict) {
+        // Distinct real accounts must never be merged together
+        return idUser;
+      }
+      // Unify only a placeholder alias record into the primary email user so all counts stay in one owner account
       const aliasSet = this.getUserAliasIds(idUser, idUser.id);
       const prev = Array.isArray((emailUser as any).previousIds) ? (emailUser as any).previousIds : [];
       (emailUser as any).previousIds = Array.from(new Set([...prev, idUser.id, ...(idUser.firebaseUid ? [idUser.firebaseUid] : [])]));
@@ -1008,7 +1159,7 @@ class Database {
   // Update Avatar URL for a user
   updateUserAvatar(identifier: string, avatarUrl: string): { user?: User; success: boolean } {
     const cleanId = String(identifier || '').trim().toLowerCase();
-    const user = this.data.users.find(
+    const user = this.findUserByIdentifier(identifier) || this.data.users.find(
       u => u.id.toLowerCase() === cleanId || 
            u.email.toLowerCase() === cleanId || 
            (u.username && u.username.toLowerCase() === cleanId)
@@ -1020,11 +1171,18 @@ class Database {
 
     const cleanAvatar = String(avatarUrl || '').trim();
     user.avatarUrl = cleanAvatar;
+    (user as any).customAvatarLocked = Boolean(cleanAvatar);
     user.updatedAt = new Date().toISOString();
 
+    const userAliases = this.getUserAliasIds(user, user.id);
     for (const m of this.data.media_files) {
-      if (m.userId === user.id || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
+      if (userAliases.has(String(m.userId || '').toLowerCase()) || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
         m.userAvatar = cleanAvatar;
+      }
+    }
+    for (const c of this.data.comments) {
+      if (userAliases.has(String(c.userId || '').toLowerCase())) {
+        c.userAvatar = cleanAvatar;
       }
     }
 
@@ -1145,13 +1303,15 @@ class Database {
     if (updates.avatarUrl !== undefined) {
       const nextAvatar = String(updates.avatarUrl).trim();
       user.avatarUrl = nextAvatar;
+      (user as any).customAvatarLocked = Boolean(nextAvatar);
+      const userAliases = this.getUserAliasIds(user, user.id);
       for (const m of this.data.media_files) {
-        if (m.userId === user.id || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
+        if (userAliases.has(String(m.userId || '').toLowerCase()) || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
           m.userAvatar = nextAvatar;
         }
       }
       for (const c of this.data.comments) {
-        if (c.userId === user.id) c.userAvatar = nextAvatar;
+        if (userAliases.has(String(c.userId || '').toLowerCase())) c.userAvatar = nextAvatar;
       }
     }
 
@@ -1384,7 +1544,10 @@ class Database {
           });
         }
         if (params.name && !existingByEmail.name) existingByEmail.name = params.name;
-        if (params.avatarUrl && !(existingByEmail as any).avatarUrl) (existingByEmail as any).avatarUrl = params.avatarUrl;
+        const cleanIncomingFbEmailAvatar = this.sanitizeAvatarUrl(params.avatarUrl);
+        if (cleanIncomingFbEmailAvatar && !(existingByEmail as any).avatarUrl && !(existingByEmail as any).customAvatarLocked) {
+          (existingByEmail as any).avatarUrl = cleanIncomingFbEmailAvatar;
+        }
         if (params.phoneNumber && !existingByEmail.phoneNumber) {
           this.assertUniqueIdentityFields({ phoneNumber: params.phoneNumber }, existingByEmail.id);
           existingByEmail.phoneNumber = params.phoneNumber;
@@ -1395,7 +1558,28 @@ class Database {
       }
     }
 
+    // Account recovery by verified phoneNumber (when Firebase OTP issues a new UID on re-login)
     if (params.phoneNumber) {
+      const existingByPhone = this.findUserByPhone(params.phoneNumber);
+      if (existingByPhone) {
+        if (existingByPhone.firebaseUid && existingByPhone.firebaseUid !== params.firebaseUid) {
+          const prevIds: string[] = Array.isArray((existingByPhone as any).previousIds)
+            ? (existingByPhone as any).previousIds
+            : [];
+          if (!prevIds.includes(existingByPhone.firebaseUid)) {
+            (existingByPhone as any).previousIds = [...prevIds, existingByPhone.firebaseUid];
+          }
+        }
+        existingByPhone.firebaseUid = params.firebaseUid;
+        if (params.name && !existingByPhone.name) existingByPhone.name = params.name;
+        const cleanPhoneAvatar = this.sanitizeAvatarUrl(params.avatarUrl);
+        if (cleanPhoneAvatar && !(existingByPhone as any).avatarUrl && !(existingByPhone as any).customAvatarLocked) {
+          (existingByPhone as any).avatarUrl = cleanPhoneAvatar;
+        }
+        existingByPhone.updatedAt = new Date().toISOString();
+        this.persist();
+        return existingByPhone;
+      }
       this.assertUniqueIdentityFields({ phoneNumber: params.phoneNumber });
     }
     if (params.username) {
@@ -1503,13 +1687,15 @@ class Database {
     if (updates.avatarUrl !== undefined) {
       const nextAvatar = String(updates.avatarUrl || '').trim();
       user.avatarUrl = nextAvatar;
+      (user as any).customAvatarLocked = Boolean(nextAvatar);
+      const userAliases = this.getUserAliasIds(user, user.id);
       for (const m of this.data.media_files) {
-        if (m.userId === user.id || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
+        if (userAliases.has(String(m.userId || '').toLowerCase()) || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
           m.userAvatar = nextAvatar;
         }
       }
       for (const c of this.data.comments) {
-        if (c.userId === user.id) c.userAvatar = nextAvatar;
+        if (userAliases.has(String(c.userId || '').toLowerCase())) c.userAvatar = nextAvatar;
       }
     }
     if (updates.bio !== undefined) user.bio = String(updates.bio).trim();
@@ -1616,10 +1802,14 @@ class Database {
       const id = 'usr_' + uuidv4().slice(0, 8);
       const apiKey = 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
       const derivedName = name && String(name).trim() ? String(name).trim() : cleanEmail.split('@')[0];
+      let derivedUsername = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase() || `user_${id.slice(-4)}`;
+      if (this.findUserByUsernameConflict(derivedUsername)) {
+        derivedUsername = `${derivedUsername}_${id.slice(-4)}`;
+      }
       user = {
         id,
         name: derivedName,
-        username: cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase(),
+        username: derivedUsername,
         email: cleanEmail,
         authProvider: 'email',
         emailVerified: false,
@@ -1647,12 +1837,13 @@ class Database {
       this.persist();
     } else {
       let updated = false;
-      if (name && user.name !== name && name !== cleanEmail.split('@')[0]) {
+      if (name && user.name !== name && name !== cleanEmail.split('@')[0] && !(user as any).customAvatarLocked && user.role !== 'admin') {
         user.name = name;
         updated = true;
       }
-      if (avatarUrl && (user as any).avatarUrl !== avatarUrl) {
-        (user as any).avatarUrl = avatarUrl;
+      const cleanIncomingAvatar = this.sanitizeAvatarUrl(avatarUrl);
+      if (cleanIncomingAvatar && !(user as any).avatarUrl && !(user as any).customAvatarLocked) {
+        (user as any).avatarUrl = cleanIncomingAvatar;
         updated = true;
       }
       if (updated) {
@@ -2343,9 +2534,81 @@ class Database {
 
   // ---------------- Social & Interactive Operations ---------------- //
 
-  // Notifications System
+  getPrimaryAdminUser(preferredIdentifier?: string): User | undefined {
+    if (preferredIdentifier) {
+      const preferred = this.findUserByIdentifier(preferredIdentifier);
+      if (preferred && preferred.role === 'admin') return preferred;
+    }
+    return (
+      this.data.users.find(u => u.role === 'admin' && Boolean((u as any).avatarUrl)) ||
+      this.data.users.find(u => u.role === 'admin') ||
+      this.findUserByIdentifier('usr_rajkali_owner') ||
+      this.findUserByEmail('rajkalikumar8789@gmail.com')
+    );
+  }
+
+  private isAdminSystemActor(actorId?: string, notif?: Partial<Notification>): boolean {
+    const cleanId = String(actorId || '').trim().toLowerCase();
+    if (
+      cleanId === 'masti_admin' ||
+      cleanId === 'admin' ||
+      cleanId === 'usr_rajkali_owner' ||
+      cleanId === 'masti_payout_bot' ||
+      cleanId === 'masti_challenge_bot'
+    ) {
+      return true;
+    }
+    if (cleanId === 'usr_masti_video_system') {
+      const actorName = String(notif?.actorName || '').trim().toLowerCase();
+      const isAdminNamed =
+        !actorName ||
+        actorName === 'admin' ||
+        actorName.includes('admin') ||
+        actorName === 'masti video' ||
+        actorName === 'masti bash' ||
+        actorName === 'mastibase';
+      if (isAdminNamed || notif?.type === 'system' || notif?.type === 'monetization') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  presentNotification(n: Notification, baseUrl: string = ''): Notification {
+    if (!n) return n;
+    const actorId = String((n as any).actorId || '');
+    const actorUser = actorId ? this.findUserByIdentifier(actorId) : undefined;
+    const isAdminActor = actorUser?.role === 'admin' || this.isAdminSystemActor(actorId, n);
+    let resolvedAvatar = String(n.actorAvatar || '');
+
+    if (isAdminActor) {
+      const adminUser =
+        (actorUser?.role === 'admin' ? actorUser : undefined) ||
+        this.getPrimaryAdminUser(actorId);
+      const adminSavedAvatar = String((adminUser as any)?.avatarUrl || '').trim();
+      if (adminSavedAvatar) {
+        resolvedAvatar = adminSavedAvatar;
+      }
+    } else if (!resolvedAvatar && actorUser) {
+      resolvedAvatar = String((actorUser as any)?.avatarUrl || '');
+    }
+
+    if (baseUrl && resolvedAvatar && !resolvedAvatar.startsWith('data:')) {
+      resolvedAvatar = normalizeMediaBaseUrl(resolvedAvatar, baseUrl);
+    }
+
+    if (resolvedAvatar === (n.actorAvatar || '')) {
+      return n;
+    }
+    return { ...n, actorAvatar: resolvedAvatar };
+  }
+
+  // Notifications System — strictly owner-isolated and permanently persisted until explicitly deleted
   createNotification(params: {
     userId: string;
+    userEmail?: string;
+    firebaseUid?: string;
+    userName?: string;
     actorId: string;
     actorName: string;
     actorAvatar?: string;
@@ -2355,11 +2618,33 @@ class Database {
     mediaId?: string;
     mediaThumbnail?: string;
   }): Notification {
-    const targetCanonicalId = this.resolveCanonicalUserId(params.userId);
-    const actorCanonicalId = this.resolveCanonicalUserId(params.actorId);
-    const targetAliases = this.getUserAliasIds(this.findUserByIdentifier(targetCanonicalId), targetCanonicalId);
+    const cleanEmail = params.userEmail && params.userEmail.includes('@') ? params.userEmail.trim().toLowerCase() : '';
+    const rawTarget = String(params.userId || cleanEmail || params.firebaseUid || '').trim();
+    if (!rawTarget || rawTarget === 'usr_anonymous' || rawTarget === 'anonymous') {
+      return null as any;
+    }
 
-    // Avoid self-notifications across aliases
+    let targetUser =
+      (params.userId ? this.findUserByIdentifier(params.userId) : undefined) ||
+      (params.firebaseUid ? (this.findUserByFirebaseUid(params.firebaseUid) || this.findUserByIdentifier(params.firebaseUid)) : undefined) ||
+      (cleanEmail ? this.findUserByEmail(cleanEmail) : undefined);
+
+    if (!targetUser && (cleanEmail || params.firebaseUid || params.userId)) {
+      if (cleanEmail || params.firebaseUid) {
+        targetUser = this.resolveOrSyncActor({
+          userId: params.userId,
+          firebaseUid: params.firebaseUid,
+          email: cleanEmail || undefined,
+          userName: params.userName,
+        });
+      }
+    }
+
+    const targetCanonicalId = targetUser?.id || this.resolveCanonicalUserId(rawTarget);
+    let actorCanonicalId = this.resolveCanonicalUserId(params.actorId);
+    const targetAliases = this.getStrictNotificationOwnerAliases(targetUser, targetCanonicalId);
+
+    // Avoid self-notifications across aliases for engagement events (system/monetization alerts still save)
     if (
       (targetCanonicalId === actorCanonicalId || targetAliases.has(actorCanonicalId.toLowerCase())) &&
       params.type !== 'monetization' &&
@@ -2368,15 +2653,32 @@ class Database {
       return null as any;
     }
 
-    const actorUser = this.findUserByIdentifier(actorCanonicalId);
+    let actorUser = this.findUserByIdentifier(actorCanonicalId);
+    if (!actorUser && this.isAdminSystemActor(actorCanonicalId, params)) {
+      actorUser = this.getPrimaryAdminUser(actorCanonicalId);
+      if (actorUser?.id) {
+        actorCanonicalId = actorUser.id;
+      }
+    }
+
+    const isAdminActor = actorUser?.role === 'admin' || this.isAdminSystemActor(actorCanonicalId, params);
+    const adminSavedAvatar = isAdminActor ? String((actorUser as any)?.avatarUrl || '').trim() : '';
+    const effectiveActorAvatar =
+      (isAdminActor && adminSavedAvatar) ||
+      params.actorAvatar ||
+      String((actorUser as any)?.avatarUrl || '');
+
     const notif: Notification = {
       id: 'notif_' + uuidv4().slice(0, 8),
       userId: targetCanonicalId,
+      ownerId: targetCanonicalId,
+      recipientEmail: targetUser?.email || cleanEmail || undefined,
+      recipientFirebaseUid: targetUser?.firebaseUid || params.firebaseUid || undefined,
       actorId: actorCanonicalId,
       actorName: params.actorName || actorUser?.name || 'Masti User',
       // Inline (base64) pictures are never copied into a notification: each copy adds
       // ~25 KB to the snapshot every request loads. They are resolved from the actor on read.
-      actorAvatar: this.storableNotificationAvatar(params.actorAvatar || (actorUser as any)?.avatarUrl || ''),
+      actorAvatar: this.storableNotificationAvatar(effectiveActorAvatar),
       type: params.type,
       title: params.title,
       message: params.message,
@@ -2417,26 +2719,47 @@ class Database {
     if (changed) this.__dirty = true;
   }
 
-  getUserNotifications(userId: string): Notification[] {
-    const aliasSet = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
-    const avatarByActor = new Map<string, string>();
+  private notificationBelongsToOwner(n: Notification, ownerAliases: Set<string>, ownerCanonicalId?: string): boolean {
+    if (!n || ownerAliases.size === 0) return false;
+    const notifOwnerKeys = [n.ownerId, n.userId, n.recipientEmail, n.recipientFirebaseUid]
+      .map(v => String(v || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (notifOwnerKeys.length === 0) return false;
+
+    // If the notification carries an explicit immutable ownerId/userId that resolves to a DIFFERENT existing user,
+    // never return it to this caller even if some secondary field matched.
+    const primaryTarget = String(n.ownerId || n.userId || '').trim();
+    if (primaryTarget && ownerCanonicalId) {
+      const resolvedNotifOwner = this.findUserByIdentifier(primaryTarget);
+      if (resolvedNotifOwner && resolvedNotifOwner.id.toLowerCase() !== ownerCanonicalId.toLowerCase()) {
+        return false;
+      }
+    }
+
+    return notifOwnerKeys.some(k => ownerAliases.has(k));
+  }
+
+  getUserNotifications(userId: string, baseUrl: string = ''): Notification[] {
+    const ownerUser = this.findUserByIdentifier(userId);
+    const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
+    const ownerCanonicalId = ownerUser?.id;
     return this.data.notifications
-      .filter(n => aliasSet.has(String(n.userId || '').toLowerCase()))
+      .filter(n => this.notificationBelongsToOwner(n, aliasSet, ownerCanonicalId))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .map(n => {
-        if (n.actorAvatar) return n;
-        const actorId = String((n as any).actorId || '');
-        if (!actorId) return n;
-        if (!avatarByActor.has(actorId)) {
-          avatarByActor.set(actorId, String((this.findUserByIdentifier(actorId) as any)?.avatarUrl || ''));
-        }
-        return { ...n, actorAvatar: avatarByActor.get(actorId) || '' };
+        const normalized = ownerCanonicalId && n.userId !== ownerCanonicalId
+          ? { ...n, userId: ownerCanonicalId, ownerId: ownerCanonicalId }
+          : n;
+        return this.presentNotification(normalized, baseUrl);
       });
   }
 
   markNotificationRead(notificationId: string, userId: string): boolean {
-    const aliasSet = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
-    const notif = this.data.notifications.find(n => n.id === notificationId && aliasSet.has(String(n.userId || '').toLowerCase()));
+    const ownerUser = this.findUserByIdentifier(userId);
+    const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
+    const notif = this.data.notifications.find(
+      n => n.id === notificationId && this.notificationBelongsToOwner(n, aliasSet, ownerUser?.id)
+    );
     if (notif) {
       notif.isRead = true;
       this.persist();
@@ -2446,10 +2769,11 @@ class Database {
   }
 
   markAllNotificationsRead(userId: string): boolean {
-    const aliasSet = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
+    const ownerUser = this.findUserByIdentifier(userId);
+    const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
     let changed = false;
     for (const notif of this.data.notifications) {
-      if (aliasSet.has(String(notif.userId || '').toLowerCase()) && !notif.isRead) {
+      if (this.notificationBelongsToOwner(notif, aliasSet, ownerUser?.id) && !notif.isRead) {
         notif.isRead = true;
         changed = true;
       }
@@ -2459,14 +2783,34 @@ class Database {
   }
 
   getUnreadNotificationsCount(userId: string): number {
-    const aliasSet = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
-    return this.data.notifications.filter(n => aliasSet.has(String(n.userId || '').toLowerCase()) && !n.isRead).length;
+    const ownerUser = this.findUserByIdentifier(userId);
+    const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
+    return this.data.notifications.filter(
+      n => this.notificationBelongsToOwner(n, aliasSet, ownerUser?.id) && !n.isRead
+    ).length;
+  }
+
+  deleteNotification(notificationId: string, userId: string): boolean {
+    const ownerUser = this.findUserByIdentifier(userId);
+    const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
+    const initialLen = this.data.notifications.length;
+    this.data.notifications = this.data.notifications.filter(
+      n => !(n.id === notificationId && this.notificationBelongsToOwner(n, aliasSet, ownerUser?.id))
+    );
+    if (this.data.notifications.length !== initialLen) {
+      this.persist();
+      return true;
+    }
+    return false;
   }
 
   clearNotifications(userId: string): boolean {
-    const aliasSet = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
+    const ownerUser = this.findUserByIdentifier(userId);
+    const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
     const initialLen = this.data.notifications.length;
-    this.data.notifications = this.data.notifications.filter(n => !aliasSet.has(String(n.userId || '').toLowerCase()));
+    this.data.notifications = this.data.notifications.filter(
+      n => !this.notificationBelongsToOwner(n, aliasSet, ownerUser?.id)
+    );
     if (this.data.notifications.length !== initialLen) {
       this.persist();
       return true;
@@ -4074,10 +4418,12 @@ class Database {
     }
 
     if (hasStatusChange && newStatus !== existingStatus) {
+      const adminUser = this.getPrimaryAdminUser(actingAdmin?.id || actingAdmin?.email);
       this.createNotification({
         userId: user.id,
-        actorId: 'masti_admin',
-        actorName: 'Masti Bash Admin',
+        actorId: adminUser?.id || 'masti_admin',
+        actorName: adminUser?.name || 'Masti Bash Admin',
+        actorAvatar: (adminUser as any)?.avatarUrl || '',
         type: 'monetization',
         title: newStatus === 'active' ? '💰 Monetization Activated!' : '⚠️ Monetization Status Changed',
         message: newStatus === 'active'
@@ -4208,10 +4554,12 @@ class Database {
       user.updatedAt = nowIso;
 
       if (hasStatusChange && nextStatus !== existingStatus) {
+        const adminUser = this.getPrimaryAdminUser(adminActorId);
         this.createNotification({
           userId: user.id,
-          actorId: adminActorId || 'masti_admin',
-          actorName: 'Masti Bash Admin',
+          actorId: adminUser?.id || adminActorId || 'masti_admin',
+          actorName: adminUser?.name || 'Masti Bash Admin',
+          actorAvatar: (adminUser as any)?.avatarUrl || '',
           type: 'monetization',
           title: nextStatus === 'active' ? '💰 Monetization Activated!' : '⚠️ Monetization Status Changed',
           message:
@@ -4571,10 +4919,12 @@ class Database {
     this.data.payouts.unshift(payout);
 
     // Send notification to creator
+    const adminUserForPayout = this.getPrimaryAdminUser();
     this.createNotification({
       userId: canonicalUserId,
-      actorId: 'masti_payout_bot',
+      actorId: adminUserForPayout?.id || 'masti_payout_bot',
       actorName: 'Masti Bash Payouts',
+      actorAvatar: (adminUserForPayout as any)?.avatarUrl || '',
       type: 'monetization',
       title: '⏳ Withdrawal Request Submitted!',
       message: `₹${numericAmount.toFixed(2)} withdrawal request to ${parsed.accountInfo} (${method.toUpperCase()}) has been received and is under review. Ref: ${payout.transactionRef}`,
@@ -4898,6 +5248,11 @@ class Database {
 
     const user = this.findUserById(payout.userId);
 
+    const adminUser = this.getPrimaryAdminUser(actingAdmin?.id || actingAdmin?.email);
+    const adminActorId = adminUser?.id || 'masti_payout_bot';
+    const adminActorName = adminUser?.name || 'Masti Bash Payouts';
+    const adminActorAvatar = (adminUser as any)?.avatarUrl || '';
+
     if (status === 'completed') {
       // Permanently record approved withdrawal under user's name (Date / Month / Year — never deleted)
       this.appendPermanentTransactionHistory(payout, false);
@@ -4905,8 +5260,9 @@ class Database {
       // Create success notification
       this.createNotification({
         userId: payout.userId,
-        actorId: 'masti_payout_bot',
-        actorName: 'Masti Bash Payouts',
+        actorId: adminActorId,
+        actorName: adminActorName,
+        actorAvatar: adminActorAvatar,
         type: 'monetization',
         title: '🎉 Withdrawal Successful!',
         message: `Your withdrawal of ₹${payout.amount.toFixed(2)} to ${payout.accountInfo} (${payout.method.toUpperCase()}) has been APPROVED and processed. Ref: ${payout.transactionRef}`,
@@ -4925,8 +5281,9 @@ class Database {
       // Create failure notification
       this.createNotification({
         userId: payout.userId,
-        actorId: 'masti_payout_bot',
-        actorName: 'Masti Bash Payouts',
+        actorId: adminActorId,
+        actorName: adminActorName,
+        actorAvatar: adminActorAvatar,
         type: 'monetization',
         title: '❌ Withdrawal Rejected',
         message: `Your withdrawal of ₹${payout.amount.toFixed(2)} to ${payout.accountInfo} was rejected. The amount has been refunded back to your wallet.`,
@@ -5008,11 +5365,14 @@ class Database {
     };
     payoutSetup?: PayoutBankKycDetails;
     bankDetails?: PayoutBankKycDetails;
+    forceAvatarUpdate?: boolean;
+    preserveExistingAvatar?: boolean;
   }) {
     const cleanEmail = userData.email && userData.email.includes('@') ? userData.email.trim().toLowerCase() : '';
     const genericNames = new Set(['masti user', 'masti creator', 'masti app creator', 'creator', 'user']);
     const incomingName = userData.userName ? String(userData.userName).trim() : '';
     const hasSpecificName = Boolean(incomingName && !genericNames.has(incomingName.toLowerCase()));
+    const cleanIncomingAvatar = this.sanitizeAvatarUrl(userData.userAvatar);
 
     let user =
       this.resolveOrSyncActor({
@@ -5020,13 +5380,21 @@ class Database {
         firebaseUid: userData.firebaseUid,
         email: cleanEmail || undefined,
         userName: userData.userName,
-        userAvatar: userData.userAvatar
+        userAvatar: cleanIncomingAvatar
       });
 
     if (!user) {
-      const derivedUsername = userData.username
+      if (this.isSyntheticFakeIdentifier(userData.userId) && !cleanEmail && !userData.firebaseUid) {
+        const err: any = new Error('Placeholder or bot accounts cannot be created. Use a real user account.');
+        err.statusCode = 400;
+        throw err;
+      }
+      let derivedUsername = userData.username
         ? String(userData.username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '')
         : (cleanEmail ? cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase() : userData.userId.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase());
+      if (derivedUsername && this.findUserByUsernameConflict(derivedUsername)) {
+        derivedUsername = `${derivedUsername}_${String(userData.userId || 'usr').slice(-4).toLowerCase()}`;
+      }
       const randomApiKey = 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
       const initFollowers = userData.followersCount !== undefined && Number.isFinite(Number(userData.followersCount)) ? Math.max(0, Number(userData.followersCount)) : 0;
       const initFollowing = userData.followingCount !== undefined && Number.isFinite(Number(userData.followingCount)) ? Math.max(0, Number(userData.followingCount)) : 0;
@@ -5048,7 +5416,7 @@ class Database {
       };
       (user as any).externalFollowersOffset = initFollowers;
       (user as any).externalFollowingOffset = initFollowing;
-      (user as any).avatarUrl = userData.userAvatar ? String(userData.userAvatar).trim() : '';
+      (user as any).avatarUrl = cleanIncomingAvatar;
       (user as any).bio = userData.bio !== undefined ? String(userData.bio).trim() : '';
       (user as any).socialLinks = userData.socialLinks && typeof userData.socialLinks === 'object' ? userData.socialLinks : {};
       this.data.users.push(user);
@@ -5088,21 +5456,30 @@ class Database {
           }
         }
       }
-      if (typeof userData.userAvatar === 'string' && userData.userAvatar.trim()) {
-        const nextAvatar = userData.userAvatar.trim();
-        (user as any).avatarUrl = nextAvatar;
-        const userAliases = this.getUserAliasIds(user, user.id);
-        for (const m of this.data.media_files) {
-          if (userAliases.has(String(m.userId || '').toLowerCase()) || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
-            m.userAvatar = nextAvatar;
+      if (cleanIncomingAvatar) {
+        const existingAvatar = this.sanitizeAvatarUrl((user as any).avatarUrl);
+        const shouldPreserveExisting =
+          Boolean(existingAvatar) &&
+          userData.forceAvatarUpdate !== true &&
+          (user.role === 'admin' || (user as any).customAvatarLocked === true || userData.preserveExistingAvatar === true || Boolean(existingAvatar));
+        if (!shouldPreserveExisting) {
+          (user as any).avatarUrl = cleanIncomingAvatar;
+          const userAliases = this.getUserAliasIds(user, user.id);
+          for (const m of this.data.media_files) {
+            if (userAliases.has(String(m.userId || '').toLowerCase()) || (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase())) {
+              m.userAvatar = cleanIncomingAvatar;
+            }
           }
-        }
-        for (const c of this.data.comments) {
-          if (userAliases.has(String(c.userId || '').toLowerCase())) c.userAvatar = nextAvatar;
+          for (const c of this.data.comments) {
+            if (userAliases.has(String(c.userId || '').toLowerCase())) c.userAvatar = cleanIncomingAvatar;
+          }
         }
       }
       if (userData.bio !== undefined) {
-        (user as any).bio = String(userData.bio).trim();
+        const nextBio = String(userData.bio).trim();
+        if (nextBio || !(user as any).bio) {
+          (user as any).bio = nextBio;
+        }
       }
       if (userData.socialLinks && typeof userData.socialLinks === 'object') {
         (user as any).socialLinks = {
@@ -5679,17 +6056,19 @@ class Database {
     return this.data.support_tickets.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
-  resolveSupportTicket(ticketId: string, adminReply: string): SupportTicket | null {
+  resolveSupportTicket(ticketId: string, adminReply: string, actingAdminId?: string): SupportTicket | null {
     const ticket = this.data.support_tickets.find(t => t.id === ticketId);
     if (ticket) {
       ticket.status = 'resolved';
       ticket.adminReply = adminReply;
       ticket.updatedAt = new Date().toISOString();
 
+      const adminUser = this.getPrimaryAdminUser(actingAdminId);
       this.createNotification({
         userId: ticket.userId,
-        actorId: 'usr_rajkali_owner',
-        actorName: 'Rajkali (Admin)',
+        actorId: adminUser?.id || 'usr_rajkali_owner',
+        actorName: adminUser?.name ? `${adminUser.name} (Admin)` : 'Rajkali (Admin)',
+        actorAvatar: (adminUser as any)?.avatarUrl || '',
         type: 'system',
         title: '✅ Support Ticket Resolved',
         message: `Admin replied: "${adminReply}"`
@@ -6544,10 +6923,12 @@ class Database {
         n => n.userId === user.id && n.mediaId === alreadyNotifiedKey
       );
       if (!dup) {
+        const adminUser = this.getPrimaryAdminUser(adminActorId);
         this.createNotification({
           userId: user.id,
-          actorId: adminActorId || 'masti_challenge_bot',
-          actorName: 'Masti Creator Challenges',
+          actorId: adminUser?.id || adminActorId || 'masti_challenge_bot',
+          actorName: adminUser?.name || 'Masti Creator Challenges',
+          actorAvatar: (adminUser as any)?.avatarUrl || '',
           type: 'monetization',
           title: `🎯 New Creator Challenge: ${challenge.challengeName}`,
           message: `Upload ${challenge.originalVideosTarget} original video(s) with ${challenge.viewsPerVideoTarget}+ views each & ${challenge.totalViewsTarget}+ total views before ${challenge.expiryDate} ${challenge.expiryTime} to earn ₹${challenge.bonusAmount.toFixed(2)} Extra Bonus!`,
@@ -6562,6 +6943,7 @@ class Database {
     const targets = this.getTargetedUsersForChallenge(challenge).filter(u => this.isUserMonetized(u));
     if (targets.length === 0) return;
 
+    const adminUser = this.getPrimaryAdminUser(adminActorId);
     const alreadyNotifiedKey = `challenge_notify_${challenge.id}_${eventType}`;
     for (const u of targets) {
       // Prevent duplicate activation spam to the same user for the same challenge
@@ -6585,8 +6967,9 @@ class Database {
 
       this.createNotification({
         userId: u.id,
-        actorId: adminActorId || 'masti_challenge_bot',
-        actorName: 'Masti Creator Challenges',
+        actorId: adminUser?.id || adminActorId || 'masti_challenge_bot',
+        actorName: adminUser?.name || 'Masti Creator Challenges',
+        actorAvatar: (adminUser as any)?.avatarUrl || '',
         type: 'monetization',
         title,
         message,
@@ -7043,10 +7426,12 @@ class Database {
       challenge.updatedAt = nowIso;
     }
 
+    const challengeAdmin = this.getPrimaryAdminUser(challenge.createdBy);
     this.createNotification({
       userId: canonicalUserId,
-      actorId: 'masti_challenge_bot',
-      actorName: 'Masti Creator Challenges',
+      actorId: challengeAdmin?.id || challenge.createdBy || 'masti_challenge_bot',
+      actorName: challengeAdmin?.name || 'Masti Creator Challenges',
+      actorAvatar: (challengeAdmin as any)?.avatarUrl || '',
       type: 'monetization',
       title: '🏆 Creator Challenge Bonus Credited!',
       message: `Congratulations! "${challenge.challengeName}" complete ho gaya hai aur ₹${tx.amount.toFixed(2)} Extra Bonus aapke Masti Video Wallet mein credit kar diya gaya hai.`,

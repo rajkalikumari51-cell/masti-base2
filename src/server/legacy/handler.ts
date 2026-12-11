@@ -26,7 +26,7 @@ import { verifyFirebaseIdToken } from "./services/firebaseVerify";
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key, x-user-id, x-user-name, X-Requested-With, Range, Accept, Cache-Control",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key, x-user-id, x-user-email, x-user-name, X-Requested-With, Range, Accept, Cache-Control",
   "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type",
 };
 
