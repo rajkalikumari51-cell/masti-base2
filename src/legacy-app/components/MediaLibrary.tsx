@@ -2170,7 +2170,7 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                             </div>
                             <div className="flex items-center gap-1.5 mt-0.5">
                               <img
-                                src={item.userAvatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(item.userId || 'user')}`}
+                                src={item.userAvatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(item.userName || item.userId || 'user')}`}
                                 alt="DP"
                                 className="w-4 h-4 rounded-full object-cover border border-purple-500/50"
                                 referrerPolicy="no-referrer"
@@ -2293,7 +2293,7 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
             <div className="p-4 rounded-xl bg-gradient-to-r from-purple-950/60 to-slate-950 border border-purple-800/40 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <img
-                  src={inspectedMedia.userAvatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(inspectedMedia.userId || 'user')}`}
+                  src={inspectedMedia.userAvatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(inspectedMedia.userName || inspectedMedia.userId || 'user')}`}
                   alt="Creator"
                   className="w-12 h-12 rounded-xl object-cover border-2 border-purple-500/50 bg-slate-800"
                   referrerPolicy="no-referrer"

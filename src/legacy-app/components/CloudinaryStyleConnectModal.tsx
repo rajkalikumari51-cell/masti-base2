@@ -40,11 +40,11 @@ export const CloudinaryStyleConnectModal: React.FC<{ isOpen: boolean; onClose: (
   const [activeTab, setActiveTab] = useState<'sync' | 'credentials' | 'sdk'>('sync');
   const [activeSdk, setActiveSdk] = useState<'android' | 'flutter' | 'reactnative' | 'node' | 'curl'>('android');
 
-  // Interactive 2-Way Sync Test State
-  const [syncUserId, setSyncUserId] = useState('usr_masti_creator_1');
-  const [syncUserName, setSyncUserName] = useState('Rahul Masti Star');
-  const [syncFollowers, setSyncFollowers] = useState('12500');
-  const [syncBio, setSyncBio] = useState('Masti Video official creator - Dance & Bhojpuri shorts');
+  // Interactive 2-Way Sync Test State (uses real signed-in user — never fake/bot users)
+  const [syncUserId, setSyncUserId] = useState(user?.id || '');
+  const [syncUserName, setSyncUserName] = useState(user?.name || '');
+  const [syncFollowers, setSyncFollowers] = useState(String(user?.followersCount ?? 0));
+  const [syncBio, setSyncBio] = useState((user as any)?.bio || '');
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<any>(null);
 
@@ -68,15 +68,18 @@ export const CloudinaryStyleConnectModal: React.FC<{ isOpen: boolean; onClose: (
   };
 
   const handleRunTwoWaySyncTest = async () => {
+    if (!syncUserId.trim()) {
+      showToast('Sign in with a real user account or enter a real User ID first.', 'error');
+      return;
+    }
     setIsSyncing(true);
     try {
-      const avatarUrl = `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(syncUserName)}`;
       const res = await api.syncUserFromApp({
         userId: syncUserId.trim(),
         userName: syncUserName.trim(),
-        userAvatar: avatarUrl,
+        userAvatar: (user as any)?.avatarUrl || '',
         followersCount: parseInt(syncFollowers, 10) || 0,
-        followingCount: 15,
+        followingCount: (user as any)?.followingCount || 0,
         bio: syncBio.trim()
       });
 
@@ -451,7 +454,7 @@ export const CloudinaryStyleConnectModal: React.FC<{ isOpen: boolean; onClose: (
 JSONObject userPayload = new JSONObject();
 userPayload.put("userId", "usr_masti_123");
 userPayload.put("userName", "Rahul Verma");
-userPayload.put("userAvatar", "https://api.dicebear.com/7.x/bottts/svg?seed=Rahul");
+userPayload.put("userAvatar", "https://example.com/creator-dp.jpg");
 userPayload.put("followersCount", 12500);
 
 RequestBody syncBody = RequestBody.create(

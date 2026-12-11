@@ -432,6 +432,39 @@ export const AdminConsole: React.FC<{ onNavigateToPayouts?: () => void }> = ({ o
                   try {
                     const dataUrl = await resizeAvatarFile(file);
                     setAdminAvatarUrl(dataUrl);
+                    const target = adminTargetId || authUser?.id;
+                    if (target) {
+                      setSavingAdminProfile(true);
+                      try {
+                        const res = isAdmin
+                          ? await api.updateUserAvatar(target, dataUrl)
+                          : await api.updateSelfIdentity({ avatarUrl: dataUrl });
+                        const updated = (res as any).user || (res as any).data;
+                        if (res.success && updated) {
+                          setAdminAvatarUrl(updated.avatarUrl || dataUrl);
+                          if (
+                            authUser &&
+                            (authUser.id === target ||
+                              authUser.email?.toLowerCase() === updated.email?.toLowerCase() ||
+                              authUser.role === 'admin')
+                          ) {
+                            updateSessionUser(updated, (res as any).token);
+                          }
+                          setUsers((prev) =>
+                            prev.map((u) =>
+                              u.id === target || u.email?.toLowerCase() === updated.email?.toLowerCase()
+                                ? { ...u, ...updated }
+                                : u
+                            )
+                          );
+                          showToast('success', 'DP Saved', 'Aapki Admin DP permanently save ho gayi!');
+                        } else {
+                          showToast('error', 'Save Failed', res.error || 'DP save nahi ho saki.');
+                        }
+                      } finally {
+                        setSavingAdminProfile(false);
+                      }
+                    }
                   } catch (err: any) {
                     showToast('error', 'Image Error', err.message || 'Photo select nahi ho saki.');
                   } finally {

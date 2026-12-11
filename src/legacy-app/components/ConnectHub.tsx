@@ -185,7 +185,7 @@ export const ConnectHub: React.FC = () => {
           body: JSON.stringify({
             email: testUserId || currentUserEmail,
             name: currentUserName,
-            avatarUrl: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(testUserId || 'creator')}`
+            avatarUrl: user?.avatarUrl || ''
           })
         };
       } else if (selectedEndpoint === 'GET /api/v1/social/notifications') {
@@ -218,28 +218,38 @@ export const ConnectHub: React.FC = () => {
     setIsRunningPlayground(false);
   };
 
-  // Compact, Step-by-Step Replit AI Master Prompt (Easy 1-Shot Connection + Hardened Auth, Signed Media, Adaptive HLS, Social, Monetization, Challenges, Chat & Calls)
-  const replitAiPrompt = `Connect this Masti Video App to our live MastiBase Backend API in one clean pass. Replace all mock data and local Firestore counts with real API calls.
+  // Complete Google AI Studio & Replit AI Master Prompt (1-Shot Connection: Auth + Logout/Re-Login Full Recovery + No Bot Users + Media/HLS + Social + Monetization + Challenges + Notifications with Admin DP + Chat & Calls)
+  const replitAiPrompt = `Connect this Masti Video App to our live MastiBase Backend API in one clean pass (compatible with Google AI Studio & Replit AI). Replace all mock data, fake/bot users, and local Firestore counts with real MastiBase API calls.
 
-0. DO THIS FIRST (SINGLE CLIENT + STARTUP CHECK):
+0. DO THIS FIRST (SINGLE CLIENT, STARTUP CHECK & ORIGINAL-ONLY USER POLICY):
 - Create ONE shared API service file (e.g. src/services/mastiApi.ts or lib/services/masti_api.dart) and route every screen through it.
-- Save MASTI_BASE_URL="${currentBaseUrl}" and MASTI_API_KEY="${activeApiKey}" in Replit Secrets / env config (never commit secrets to git).
+- Save MASTI_BASE_URL="${currentBaseUrl}" and MASTI_API_KEY="${activeApiKey}" in Secrets / env config (never commit secrets to git).
 - Attach these headers on EVERY API request:
   * "x-api-key": MASTI_API_KEY
   * "Authorization": "Bearer <savedMastiToken_or_FirebaseIdToken>" (after login)
   * "x-user-id": "<logged_in_user_id_or_email>"
 - Unwrap responses safely via: res.data ?? res.videos ?? res.feed ?? res.user ?? res.challenges ?? res.
 - Startup Health Check: Call GET ${currentBaseUrl}/api (expect 200) and GET ${currentBaseUrl}/api/videos/feed immediately after wiring to confirm live connection.
+- STRICT ORIGINAL-USER POLICY: NEVER create fake/bot/demo users, seed placeholders, or "bottts" robot avatars. Only authenticate & sync real signed-in users.
 
-1. AUTH, CREDENTIALS & 2-WAY PROFILE SYNC:
+1. AUTH, LOGOUT -> RE-LOGIN FULL DATA & DP RECOVERY + 2-WAY PROFILE SYNC:
 - Admin / App Email: "${currentUserEmail}"
-- Firebase Login (recommended): Call firebaseUser.getIdToken() and POST ${currentBaseUrl}/api/auth/firebase-login { firebaseIdToken, firebaseUid, email, name, avatarUrl, phoneNumber, username } -> save returned res.token ("mb_token"), res.user.id, and res.user.apiKey!
-- Email Sync: POST ${currentBaseUrl}/api/auth/email-sync { email, name, username, avatarUrl, bio, firebaseIdToken? } -> save res.token & res.user.id.
-- Edit Own Profile (call immediately on save; NEVER send userId in body): PUT ${currentBaseUrl}/api/videos/social/profile/me (Bearer token) { name, username, avatarUrl, bio, socialLinks } -> update local profile from res.user.
-- Sync Profile Details: POST ${currentBaseUrl}/api/v1/social/user/sync { userId, firebaseUid, email, userName, username, userAvatar, bio, socialLinks }
+- Logout: Call POST ${currentBaseUrl}/api/auth/logout (Bearer) and clear ONLY the local session token — NEVER delete user data, DP, videos, followers, or wallet on logout.
+- Sign-In & Re-Login Recovery (returns full saved user + DP + media + wallet + notifications):
+  * Firebase Login (recommended): Call firebaseUser.getIdToken() and POST ${currentBaseUrl}/api/auth/firebase-login { firebaseIdToken, firebaseUid, email, name, avatarUrl, phoneNumber, username }
+  * Google Sign-In: POST ${currentBaseUrl}/api/auth/google { firebaseIdToken }
+  * Phone OTP Sign-In: POST ${currentBaseUrl}/api/auth/phone { firebaseIdToken }
+  * Email Sync: POST ${currentBaseUrl}/api/auth/email-sync { email, name, username, avatarUrl, bio, firebaseIdToken? }
+  * Password Login: POST ${currentBaseUrl}/api/auth/login { email, password }
+  * Session Resume: GET ${currentBaseUrl}/api/auth/me (or /api/auth/profile) with Bearer token
+  -> On ANY login/re-login, save res.token ("mb_token"), res.user.id, res.user.apiKey, AND immediately restore res.user + res.data (saved DP "avatarUrl", name, username, bio, socialLinks, uploadedMedia, likedMediaIds, savedMediaIds, followersCount, followingCount, notifications, monetization) so logging out & logging back in returns 100% of user data & DP with zero loss!
+  -> NEVER overwrite a user's saved MastiBase DP ("avatarUrl") on re-login with Google's default photoURL.
+- Edit Own Profile & DP (call ONLY when user explicitly edits profile; NEVER send userId in body):
+  PUT ${currentBaseUrl}/api/videos/social/profile/me (Bearer token) { name, username, avatarUrl, bio, socialLinks } -> update local profile from res.user.
+- Sync Profile Details: POST ${currentBaseUrl}/api/v1/social/user/sync { userId, firebaseUid, email, userName, username, userAvatar, bio, socialLinks } (only send "forceAvatarUpdate": true when user intentionally picks a new DP).
 - Own Full 360° Profile & Live Counts (requires auth): GET ${currentBaseUrl}/api/v1/social/user/:emailOrId/synced-profile
   -> Always render server user.id, name, username, avatarUrl, bio, socialLinks, isVerified (Blue Tick), followersCount, followingCount, postsCount, totalLikes, totalComments, totalShares, totalSaves, totalViews, unreadNotificationsCount, unreadChatsCount, uploadedMedia, savedMediaIds, likedMediaIds. Auto-refresh on open & every 6s (pause in background).
-- Other Creator's Public Profile (requires auth): GET ${currentBaseUrl}/api/v1/social/user/:creatorId (returns safe creator info + uploadedMedia).
+- Creators Directory & Public Creator Profile (requires auth): GET ${currentBaseUrl}/api/v1/social/users | GET ${currentBaseUrl}/api/v1/social/user/:creatorId.
 - NEVER read follower/like/view/wallet counts from Firestore.
 
 2. REELS FEED, ADAPTIVE HLS PLAYER & SIGNED MEDIA URLS:
@@ -248,44 +258,48 @@ export const ConnectHub: React.FC = () => {
 - Quality Picker: ONLY show options present in item.qualities / item.qualityUrls ("1080p","720p","460p","360p","260p","auto"); never serve Original if missing.
 - CRITICAL Media URLs: Pass item.hlsMasterUrl / item.videoUrl / item.qualityUrls / item.posterUrl VERBATIM (do NOT strip "?st=" query tokens—private videos use signed "?st=" URLs). If calling GET ${currentBaseUrl}/api/v1/media/stream/:id, handle both HTTP 302 redirect and JSON { success: true, external: true, streamUrl }.
 - Prefetch next reel via item.preloadHints?.nextHlsMasterUrl (skip if Data Saver ON).
-- Bind item.profile (id, name, username, avatarUrl, isVerified, followersCount) & item.social (views, likes, comments, shares, saves, isLiked, isFollowingCreator, isBookmarked).
+- Bind item.profile (id, name, username, avatarUrl, isVerified, followersCount), item.music, & item.social (views, likes, comments, shares, saves, isLiked, isFollowingCreator, isBookmarked).
 
-3. VIEWS, WATCH TELEMETRY, SOCIAL & SEARCH:
-- Authenticated view count: POST ${currentBaseUrl}/api/v1/social/view (Bearer user token) { mediaId } -> increments view totals only; client-reported duration never qualifies rewards
-- Challenge watch qualification: POST ${currentBaseUrl}/api/v1/social/view/start { mediaId } when playback starts, then POST ${currentBaseUrl}/api/v1/social/view/complete { mediaId, watchSessionId } on pause/end; the server checks elapsed time and the existing 24-hour duplicate limit
-- Watch Telemetry (personalizes feed): POST ${currentBaseUrl}/api/v1/social/watch { mediaId, viewerId, watchTimeSec, durationSec, completionRate, replayed, skipped } (skipped: true if <2s)
+3. VIEWS, WATCH TELEMETRY, SOCIAL INTERACTIONS & SEARCH:
+- Authenticated view count: POST ${currentBaseUrl}/api/v1/social/view (Bearer user token) { mediaId }
+- Challenge watch qualification: POST ${currentBaseUrl}/api/v1/social/view/start { mediaId } on playback start, then POST ${currentBaseUrl}/api/v1/social/view/complete { mediaId, watchSessionId } on pause/end.
+- Watch Telemetry (personalizes feed): POST ${currentBaseUrl}/api/v1/social/watch { mediaId, viewerId, watchTimeSec, durationSec, completionRate, replayed, skipped }
 - Like: POST ${currentBaseUrl}/api/v1/social/like { mediaId, userId, userName }
-- Comments: GET ${currentBaseUrl}/api/v1/social/comments/:mediaId | POST ${currentBaseUrl}/api/v1/social/comment { mediaId, userId, userName, userAvatar, comment }
-- Comment Like: POST ${currentBaseUrl}/api/v1/social/comment/:commentId/like { userId } toggles and returns { liked, likesCount }; every comment from GET carries likesCount & isLiked (pass ?userId=<id>). Never keep comment likes only on the device.
-- Follow/Unfollow: POST ${currentBaseUrl}/api/v1/social/follow { followerId, followingId } | Lists (auth required): GET /api/v1/social/followers/:userId & /following/:userId
+- Comments & Comment Likes: GET ${currentBaseUrl}/api/v1/social/comments/:mediaId?userId=<id> | POST ${currentBaseUrl}/api/v1/social/comment { mediaId, userId, userName, userAvatar, comment } | POST ${currentBaseUrl}/api/v1/social/comment/:commentId/like { userId }
+- Follow/Unfollow: POST ${currentBaseUrl}/api/v1/social/follow { followerId, followingId } | Lists: GET /api/v1/social/followers/:userId & /following/:userId
 - Bookmark/Save: POST ${currentBaseUrl}/api/v1/social/bookmark { mediaId, userId } | List: GET ${currentBaseUrl}/api/v1/social/bookmarks/:emailOrId
 - Share: POST ${currentBaseUrl}/api/v1/social/share { mediaId, userId, platform }
 - Search (videos, users, hashtags): GET ${currentBaseUrl}/api/v1/search?query=<text>&type=all
 
-4. VIDEO UPLOAD & MULTI-QUALITY VARIANTS:
-- Upload Video (multipart/form-data): POST ${currentBaseUrl}/api/v1/media/upload (field "files", or "video" on /api/videos/upload)
+4. VIDEO, REEL, PHOTO & AUDIO UPLOAD (SINGLE + LARGE CHUNKED) & QUALITIES:
+- Upload (multipart/form-data): POST ${currentBaseUrl}/api/v1/media/upload (field "files", or "video" on /api/videos/upload)
   Fields: files, userId, userEmail, userName, userAvatar, title, description, isOriginal, visibility ("public"|"private"), width, height, duration
-- Optional Quality/HLS upload: POST /api/v1/media/:id/quality/:quality (file), POST /api/v1/media/:id/hls/:quality (.m3u8 <=512KB, segments <=16MB), finalize POST /api/v1/media/:id/quality-status { qualityStatus: "ready" }.
+- Large File Chunked Upload: POST /api/v1/media/upload/chunk/init -> POST /api/v1/media/upload/chunk -> POST /api/v1/media/upload/chunk/complete
+- Optional Quality/HLS & Delete: POST /api/v1/media/:id/quality/:quality (file), POST /api/v1/media/:id/hls/:quality (.m3u8 <=512KB, segments <=16MB), POST /api/v1/media/:id/quality-status { qualityStatus: "ready" }, DELETE /api/v1/media/:id.
 
-5. MONETIZATION, REEL PAY, PAYOUTS & ADMOB:
+5. MONETIZATION, REEL PAY, PAYOUTS/KYC & ADMOB:
 - Global Switch & AdMob Config: GET ${currentBaseUrl}/api/v1/social/monetization/config & GET ${currentBaseUrl}/api/v1/admob
-  -> Read isEnabled, isAdMobEnabled, appId, bannerAdUnitId, interstitialAdUnitId, rewardedAdUnitId, nativeAdUnitId, appOpenAdUnitId, customAdUnits, reelsAdFrequency, testMode.
-- Creator Wallet & Exact Reel Pay Rate (auth required): GET ${currentBaseUrl}/api/v1/social/monetization/:emailOrId
-  -> Shows isEnabled, monetizationStatus, walletBalance (₹), totalEarnings (₹), rewardViewsTarget, rewardAmount, perViewEarning, totalViews, monetizedViews, bankDetails, payouts, walletTransactions.
+- Creator Wallet & Exact Reel Pay Rate: GET ${currentBaseUrl}/api/v1/social/monetization/:emailOrId
 - Save Payout/KYC Setup (UPI/PhonePe/Bank/PAN): POST/PUT ${currentBaseUrl}/api/videos/social/monetization/payout-setup { method, originalName, accountHolderName, upiId, phonepeUpiId, bankName, accountNumber, ifsc, panNumber, mobileNumber, gmailAddress, country, state, district, post, zipCode }
-- Withdraw Request: POST ${currentBaseUrl}/api/v1/social/monetization/payout { userId, amount, method: "upi"|"phonepe"|"bank_transfer", accountInfo } -> queues a request for manual payment
+- Withdraw Request: POST ${currentBaseUrl}/api/v1/social/monetization/payout { userId, amount, method: "upi"|"phonepe"|"bank_transfer", accountInfo }
 - NEVER calculate or edit walletBalance on client; server handles all earnings & payouts.
 
 6. CREATOR CHALLENGES & EXTRA BONUS SYSTEM:
 - Fetch Challenges & Wallet History: GET ${currentBaseUrl}/api/v1/challenges/my (or /api/v1/challenges/user/:userId)
-  -> Returns challenges (challengeName, status, originalVideosTarget, viewsPerVideoTarget, totalViewsTarget, startAt, expiresAt, bonusAmount, progress { validOriginalVideosCount, qualifyingVideosCount, totalValidViews, isEligible, bonusCredited }), walletBalance, totalEarnings, walletTransactions.
 - Verify & Auto-Credit Challenge: POST ${currentBaseUrl}/api/v1/challenges/:id/verify
 - Wallet History Endpoint: GET ${currentBaseUrl}/api/v1/challenges/wallet/transactions
-- Render Challenge Progress, Start/Expiry Date-Time, Bonus Amount (₹), notifications, and "Creator Challenge Bonus" entries in Wallet History.
 
-7. REAL-TIME CHAT, NOTIFICATIONS & AUDIO/VIDEO CALLS:
-- Chat: POST ${currentBaseUrl}/api/v1/social/chat/send { senderId, senderName, receiverId, message } | GET /api/v1/social/chat/threads/:userId | GET /api/v1/social/chat/conversation?user1=...&user2=...
-- Notifications: GET ${currentBaseUrl}/api/v1/social/notifications/:userId | POST /api/v1/social/notifications/read/:id | POST /api/v1/social/notifications/read-all/:userId
+7. PERMANENT OWNER-ISOLATED NOTIFICATIONS (WITH ADMIN DP) & SUPPORT TICKETS:
+- Push every Masti Video notification immediately so it saves permanently per owner until deleted:
+  POST ${currentBaseUrl}/api/v1/social/notifications/create (or /api/videos/social/notifications) { userId, userEmail, type, title, message, actorId, actorName, actorAvatar }
+- Fetch Owner Inbox (strictly isolated to the signed-in owner):
+  GET ${currentBaseUrl}/api/v1/social/notifications/:userId (or GET ${currentBaseUrl}/api/videos/social/notifications)
+  -> Always render notif.actorAvatar on notification cards (admin/system notices automatically carry Admin's saved DP!).
+- Mark Read & Permanent Delete: POST /api/v1/social/notifications/read/:id | POST /api/v1/social/notifications/read-all/:userId | DELETE /api/v1/social/notifications/:userId/:notifId | DELETE /api/videos/social/notifications/:id
+- Support Tickets: POST ${currentBaseUrl}/api/v1/social/support { userId, subject, message } | GET ${currentBaseUrl}/api/v1/social/support/:userId
+
+8. REAL-TIME CHAT & WEBRTC AUDIO/VIDEO CALLS:
+- Chat: POST ${currentBaseUrl}/api/v1/social/chat/send { senderId, senderName, receiverId, message } | GET /api/v1/social/chat/threads/:userId | GET /api/v1/social/chat/conversation?user1=...&user2=... | DELETE /api/v1/social/chat/conversation
 - WebRTC Calls: POST ${currentBaseUrl}/api/v1/social/call { receiverId, receiverName, callType: "video"|"audio" } | POST /api/v1/social/call/signal | GET /api/v1/social/call/signals/:userId (poll 1.5s) | POST /api/v1/social/call/status { callId, status }.`;
 
   // Full 360 SDK Code
@@ -877,7 +891,7 @@ curl -X GET "${currentBaseUrl}/api/v1/admob" \\
           }`}
         >
           <Sparkles className="w-4 h-4" />
-          <span>📋 Replit AI Master Prompt</span>
+          <span>📋 Google AI & Replit Prompt</span>
         </button>
 
         <button
@@ -937,10 +951,10 @@ curl -X GET "${currentBaseUrl}/api/v1/admob" \\
               <div>
                 <h2 className="text-lg font-bold text-white flex items-center gap-2">
                   <Sparkles className="w-5 h-5 text-amber-400" />
-                  1-Click Replit AI Integration Prompt
+                  1-Click Google AI Studio & Replit Master Prompt
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Copy this complete prompt and paste it directly into your Replit AI chat to connect your mobile/web app.
+                  Copy this complete prompt and paste it directly into Google AI Studio or Replit AI chat to connect every feature cleanly.
                 </p>
               </div>
 
@@ -949,7 +963,7 @@ curl -X GET "${currentBaseUrl}/api/v1/admob" \\
                 className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black rounded-xl text-xs flex items-center gap-2 shadow-lg transition-all"
               >
                 {copiedSection === 'replit_prompt_main' ? <Check className="w-4 h-4 text-emerald-950" /> : <Copy className="w-4 h-4" />}
-                <span>{copiedSection === 'replit_prompt_main' ? 'Prompt Copied!' : 'Copy Replit Prompt'}</span>
+                <span>{copiedSection === 'replit_prompt_main' ? 'Prompt Copied!' : 'Copy Master Prompt'}</span>
               </button>
             </div>
 

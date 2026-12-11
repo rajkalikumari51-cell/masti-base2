@@ -304,7 +304,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                       </h4>
                       <div className="flex items-center justify-between mt-1.5">
                         <div className="flex items-center gap-1 truncate">
-                          <img src={creator?.avatarUrl || item.userAvatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${item.userId}`} alt="" className="w-4 h-4 rounded-full"/>
+                          <img src={creator?.avatarUrl || item.userAvatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(creator?.name || item.userName || item.userId || 'U')}`} alt="" className="w-4 h-4 rounded-full"/>
                           <span className="text-[10px] text-slate-300 truncate">{creator?.name || item.userName}</span>
                           {creator?.isVerified && <UniqueMastiVerifiedBadge className="w-3 h-3"/>}
                         </div>

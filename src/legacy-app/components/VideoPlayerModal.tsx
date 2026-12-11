@@ -653,7 +653,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         id: targetUserId,
         name: targetName.charAt(0).toUpperCase() + targetName.slice(1),
         username: `@${formattedUsername || 'creator'}`,
-        avatarUrl: activeItem.userAvatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(targetEmail || targetUserId)}`,
+        avatarUrl: activeItem.userAvatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(targetName || targetEmail || targetUserId)}`,
         bio: 'Masti Video Creator & Content Publisher',
         postsCount: 0,
         followersCount: 0,

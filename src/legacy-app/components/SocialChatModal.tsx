@@ -93,6 +93,7 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState<number>(0);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
+  const [failedAvatarKeys, setFailedAvatarKeys] = useState<Record<string, boolean>>({});
 
   // Support Tickets State
   const [supportTickets, setSupportTickets] = useState<any[]>([]);
@@ -213,7 +214,8 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   };
 
   const handleClearAllNotifications = async () => {
-    const targetUserId = user?.id || 'usr_guest';
+    const targetUserId = user?.id || user?.email;
+    if (!targetUserId) return;
     try {
       await api.clearNotifications(targetUserId);
       setNotifications([]);
@@ -221,6 +223,29 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
       showToast('success', 'Cleared', 'All notifications deleted successfully.');
     } catch (err: any) {
       showToast('error', 'Error', err?.message || 'Failed to clear notifications');
+    }
+  };
+
+  const handleDeleteNotification = async (e: React.MouseEvent, notifId: string) => {
+    e.stopPropagation();
+    const targetUserId = user?.id || user?.email;
+    if (!targetUserId) return;
+    try {
+      const res = await api.deleteNotification(targetUserId, notifId);
+      if (res?.success) {
+        setNotifications(prev => {
+          const target = prev.find(n => n.id === notifId);
+          if (target && !target.isRead) {
+            setUnreadNotifCount(c => Math.max(0, c - 1));
+          }
+          return prev.filter(n => n.id !== notifId);
+        });
+        showToast('success', 'Deleted', 'Notification permanently deleted.');
+      } else {
+        showToast('error', 'Error', res?.error || 'Failed to delete notification');
+      }
+    } catch (err: any) {
+      showToast('error', 'Error', err?.message || 'Failed to delete notification');
     }
   };
 
@@ -282,7 +307,12 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   }, [selectedRecipientId, user?.id]);
 
   const loadNotifications = async (silent = false) => {
-    const targetUserId = user?.id || 'usr_guest';
+    const targetUserId = user?.id || user?.email;
+    if (!targetUserId) {
+      setNotifications([]);
+      setUnreadNotifCount(0);
+      return;
+    }
     if (!silent) setLoadingNotifs(true);
     try {
       const res = await api.getNotifications(targetUserId);
@@ -298,7 +328,8 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   };
 
   const loadMonetizationData = async () => {
-    const targetUserId = user?.id || user?.email || 'usr_guest';
+    const targetUserId = user?.id || user?.email;
+    if (!targetUserId) return;
     try {
       const res = await api.getMonetization(targetUserId);
       if (res.success && res.data) {
@@ -323,7 +354,8 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   };
 
   const handleMarkAllRead = async () => {
-    const targetUserId = user?.id || 'usr_guest';
+    const targetUserId = user?.id || user?.email;
+    if (!targetUserId) return;
     try {
       await api.markAllNotificationsRead(targetUserId);
       setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
@@ -1125,16 +1157,41 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
                         : 'bg-indigo-950/30 border-indigo-500/40 text-white shadow-lg'
                     }`}
                   >
-                    {/* Icon based on notification type */}
-                    <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 bg-slate-900 border border-slate-800">
-                      {notif.type === 'like' && <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />}
-                      {notif.type === 'comment' && <MessageCircle className="w-4 h-4 text-indigo-400" />}
-                      {notif.type === 'follow' && <UserPlus className="w-4 h-4 text-emerald-400" />}
-                      {notif.type === 'share' && <Share2 className="w-4 h-4 text-cyan-400" />}
-                      {notif.type === 'chat' && <Send className="w-4 h-4 text-blue-400" />}
-                      {notif.type === 'monetization' && <IndianRupee className="w-4 h-4 text-emerald-400" />}
-                      {notif.type === 'system' && <Sparkles className="w-4 h-4 text-amber-400" />}
-                    </div>
+                    {/* Actor / Admin DP with notification-type badge or fallback icon */}
+                    {(() => {
+                      const avatarKey = `${notif.id}:${notif.actorAvatar || ''}`;
+                      const showAvatar = Boolean(notif.actorAvatar && !failedAvatarKeys[avatarKey]);
+                      const typeIcon = (
+                        <>
+                          {notif.type === 'like' && <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />}
+                          {notif.type === 'comment' && <MessageCircle className="w-3.5 h-3.5 text-indigo-400" />}
+                          {notif.type === 'follow' && <UserPlus className="w-3.5 h-3.5 text-emerald-400" />}
+                          {notif.type === 'share' && <Share2 className="w-3.5 h-3.5 text-cyan-400" />}
+                          {notif.type === 'chat' && <Send className="w-3.5 h-3.5 text-blue-400" />}
+                          {notif.type === 'monetization' && <IndianRupee className="w-3.5 h-3.5 text-emerald-400" />}
+                          {notif.type === 'system' && <Sparkles className="w-3.5 h-3.5 text-amber-400" />}
+                        </>
+                      );
+                      return showAvatar ? (
+                        <div className="relative w-10 h-10 shrink-0 mt-0.5">
+                          <img
+                            src={notif.actorAvatar}
+                            alt={notif.actorName || 'Sender DP'}
+                            className="w-10 h-10 rounded-xl object-cover border border-slate-700 bg-slate-900"
+                            onError={() =>
+                              setFailedAvatarKeys((prev) => ({ ...prev, [avatarKey]: true }))
+                            }
+                          />
+                          <span className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-slate-950 border border-slate-700 flex items-center justify-center shadow">
+                            {typeIcon}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 bg-slate-900 border border-slate-800">
+                          {typeIcon}
+                        </div>
+                      );
+                    })()}
 
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
@@ -1144,9 +1201,20 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
                             <span className="w-2 h-2 rounded-full bg-indigo-500" />
                           )}
                         </h4>
-                        <span className="text-[10px] text-slate-500 font-mono shrink-0">
-                          {formatDate(notif.createdAt)}
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[10px] text-slate-500 font-mono">
+                            {formatDate(notif.createdAt)}
+                          </span>
+                          <button
+                            type="button"
+                            title="Delete notification"
+                            aria-label="Delete notification"
+                            onClick={(e) => handleDeleteNotification(e, notif.id)}
+                            className="p-1 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                       <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
                         {notif.message}
