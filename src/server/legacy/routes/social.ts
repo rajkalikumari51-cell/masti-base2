@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
+import { toPublicFollowEntry } from '../services/followList';
 import { db, SELF_TARGET_ADMIN_ERROR } from '../db';
 import { AuthenticatedRequest, authenticate, getTrustedBaseUrl, normalizeMediaBaseUrl, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
 import { buildQualityOptions } from '../services/videoQuality';
@@ -710,7 +711,7 @@ router.post('/follow/:targetUserId?', authenticate, (req: AuthenticatedRequest, 
   }
 });
 
-// Get followers of a user (Protected: Owner or Admin only; reads follow graph directly without loading private profile)
+// Get followers of a user (any signed-in user; other viewers get public profile fields only, never emails)
 router.get('/followers/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = resolveCanonicalUserId(req.params.userId);
@@ -722,9 +723,6 @@ router.get('/followers/:userId', authenticate, (req: AuthenticatedRequest, res: 
         (targetUser?.email && req.user.email?.toLowerCase() === targetUser.email.toLowerCase()) ||
         req.user.email?.toLowerCase() === req.params.userId.toLowerCase())
     );
-    if (!isSelfOrAdmin) {
-      return res.status(403).json({ success: false, error: 'Access denied: Followers list is private.' });
-    }
     const followStats = db.computeUserFollowCounts(targetUser, userId);
     const followers = (followStats.followers || []).map((f: any) => {
       const u = db.findUserByIdentifier(f.followerId);
@@ -745,14 +743,14 @@ router.get('/followers/:userId', authenticate, (req: AuthenticatedRequest, res: 
       success: true,
       userId,
       followersCount: followStats.followersCount,
-      data: followers
+      data: isSelfOrAdmin ? followers : followers.map(toPublicFollowEntry)
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message || 'Failed to get followers' });
   }
 });
 
-// Get users followed by a user (Protected: Owner or Admin only; reads follow graph directly without loading private profile)
+// Get users followed by a user (any signed-in user; other viewers get public profile fields only, never emails)
 router.get('/following/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = resolveCanonicalUserId(req.params.userId);
@@ -764,9 +762,6 @@ router.get('/following/:userId', authenticate, (req: AuthenticatedRequest, res: 
         (targetUser?.email && req.user.email?.toLowerCase() === targetUser.email.toLowerCase()) ||
         req.user.email?.toLowerCase() === req.params.userId.toLowerCase())
     );
-    if (!isSelfOrAdmin) {
-      return res.status(403).json({ success: false, error: 'Access denied: Following list is private.' });
-    }
     const followStats = db.computeUserFollowCounts(targetUser, userId);
     const following = (followStats.following || []).map((f: any) => {
       const u = db.findUserByIdentifier(f.followingId);
@@ -787,7 +782,7 @@ router.get('/following/:userId', authenticate, (req: AuthenticatedRequest, res: 
       success: true,
       userId,
       followingCount: followStats.followingCount,
-      data: following
+      data: isSelfOrAdmin ? following : following.map(toPublicFollowEntry)
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message || 'Failed to get following' });

@@ -911,15 +911,35 @@ describe('Full Security Hardening Verification Suite', () => {
         '/api/download-updates',
         '/api/updated-files',
         '/api/v1/social/stats',
-        `/api/v1/social/followers/${USER_A_ID}`,
-        `/api/v1/social/following/${USER_A_ID}`,
         `/api/v1/social/user/${USER_A_ID}/synced-profile`,
         `/api/v1/social/monetization/${USER_A_ID}`,
         `/api/v1/media/user/by-email/${encodeURIComponent(USER_A_EMAIL)}`,
-        `/api/videos/social/users/${USER_A_ID}/followers`,
-        `/api/videos/social/users/${USER_A_ID}/following`,
       ]) {
         expect((await callApp('GET', ep, authB)).status).toBe(403);
+      }
+
+      // 2b. Follower / following lists are visible to other signed-in users, without emails
+      db.toggleFollow(USER_B_ID, USER_A_ID, 'User B', 'User A');
+      for (const ep of [
+        `/api/v1/social/followers/${USER_A_ID}`,
+        `/api/videos/social/users/${USER_A_ID}/followers`,
+      ]) {
+        const listRes = await callApp('GET', ep, authB);
+        expect(listRes.status).toBe(200);
+        expect(listRes.body.data).toHaveLength(1);
+        expect(listRes.body.data[0].followerId).toBe(USER_B_ID);
+        expect(JSON.stringify(listRes.body)).not.toContain(USER_B_EMAIL);
+        expect(JSON.stringify(listRes.body)).not.toContain(USER_A_EMAIL);
+      }
+      for (const ep of [
+        `/api/v1/social/following/${USER_B_ID}`,
+        `/api/videos/social/users/${USER_B_ID}/following`,
+      ]) {
+        const listRes = await callApp('GET', ep, authA);
+        expect(listRes.status).toBe(200);
+        expect(listRes.body.data).toHaveLength(1);
+        expect(listRes.body.data[0].followingId).toBe(USER_A_ID);
+        expect(JSON.stringify(listRes.body)).not.toContain(USER_A_EMAIL);
       }
 
       // 3. Cross-user creator summary view uses lightweight public summary and NEVER loads getUserSyncedProfile

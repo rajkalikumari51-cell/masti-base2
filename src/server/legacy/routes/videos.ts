@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
+import { toPublicFollowEntry } from '../services/followList';
 import multer from '../shims/multer';
 import path from 'pathe';
 import fs from '../shims/fs';
@@ -1292,6 +1293,18 @@ router.delete('/social/comments/:commentId', authenticate, (req: AuthenticatedRe
 // 5. FOLLOW SYSTEM
 // ==========================================
 
+// Public card for one follow edge: the linked user's public profile fields, never an email.
+function publicFollowProfile(edge: any, linkedId: string) {
+  const u: any = db.findUserByIdentifier(linkedId);
+  return toPublicFollowEntry({
+    ...edge,
+    name: u?.name || '',
+    username: u?.username || '',
+    avatarUrl: u?.avatarUrl || '',
+    isVerified: Boolean(u?.isVerified),
+  });
+}
+
 // GET /api/videos/social/users/:userId/follow-state
 router.get('/social/users/:userId/follow-state', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -1333,7 +1346,7 @@ router.post('/social/users/:userId/follow', authenticate, (req: AuthenticatedReq
   }
 });
 
-// GET /api/videos/social/users/:userId/followers (Admin or self only)
+// GET /api/videos/social/users/:userId/followers (any signed-in user; public fields only for other viewers)
 router.get('/social/users/:userId/followers', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const targetUserId = db.resolveCanonicalUserId(req.params.userId);
@@ -1344,17 +1357,14 @@ router.get('/social/users/:userId/followers', authenticate, (req: AuthenticatedR
         req.user.id === targetUserId ||
         (req.user.email && targetUser?.email && req.user.email.toLowerCase() === targetUser.email.toLowerCase()))
     );
-    if (!isSelfOrAdmin) {
-      return res.status(403).json({ success: false, error: 'Access denied' });
-    }
     const followers = db.getFollowers(targetUserId);
-    return res.json({ success: true, count: followers.length, data: followers });
+    return res.json({ success: true, count: followers.length, data: isSelfOrAdmin ? followers : followers.map((f) => publicFollowProfile(f, f.followerId)) });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// GET /api/videos/social/users/:userId/following (Admin or self only)
+// GET /api/videos/social/users/:userId/following (any signed-in user; public fields only for other viewers)
 router.get('/social/users/:userId/following', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const targetUserId = db.resolveCanonicalUserId(req.params.userId);
@@ -1365,11 +1375,8 @@ router.get('/social/users/:userId/following', authenticate, (req: AuthenticatedR
         req.user.id === targetUserId ||
         (req.user.email && targetUser?.email && req.user.email.toLowerCase() === targetUser.email.toLowerCase()))
     );
-    if (!isSelfOrAdmin) {
-      return res.status(403).json({ success: false, error: 'Access denied' });
-    }
     const following = db.getFollowing(targetUserId);
-    return res.json({ success: true, count: following.length, data: following });
+    return res.json({ success: true, count: following.length, data: isSelfOrAdmin ? following : following.map((f) => publicFollowProfile(f, f.followingId)) });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
