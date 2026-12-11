@@ -809,14 +809,14 @@ export const api = {
 
   // Notifications API
   getNotifications: async (userId: string) => {
-    const res = await apiFetch(`/api/v1/social/notifications/${userId}`, {
+    const res = await apiFetch(`/api/v1/social/notifications/${encodeURIComponent(userId)}`, {
       headers: getAuthHeaders()
     });
     return parseSafeJson(res);
   },
 
   markNotificationRead: async (notificationId: string) => {
-    const res = await apiFetch(`/api/v1/social/notifications/read/${notificationId}`, {
+    const res = await apiFetch(`/api/v1/social/notifications/read/${encodeURIComponent(notificationId)}`, {
       method: 'POST',
       headers: getAuthHeaders()
     });
@@ -824,15 +824,23 @@ export const api = {
   },
 
   markAllNotificationsRead: async (userId: string) => {
-    const res = await apiFetch(`/api/v1/social/notifications/read-all/${userId}`, {
+    const res = await apiFetch(`/api/v1/social/notifications/read-all/${encodeURIComponent(userId)}`, {
       method: 'POST',
       headers: getAuthHeaders()
     });
     return parseSafeJson(res);
   },
 
+  deleteNotification: async (userId: string, notificationId: string) => {
+    const res = await apiFetch(`/api/v1/social/notifications/${encodeURIComponent(userId)}/${encodeURIComponent(notificationId)}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders()
+    });
+    return parseSafeJson(res);
+  },
+
   clearNotifications: async (userId: string) => {
-    const res = await apiFetch(`/api/v1/social/notifications/${userId}`, {
+    const res = await apiFetch(`/api/v1/social/notifications/${encodeURIComponent(userId)}`, {
       method: 'DELETE',
       headers: getAuthHeaders()
     });
