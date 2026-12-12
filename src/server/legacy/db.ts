@@ -2617,6 +2617,7 @@ class Database {
     message: string;
     mediaId?: string;
     mediaThumbnail?: string;
+    allowSelf?: boolean;
   }): Notification {
     const cleanEmail = params.userEmail && params.userEmail.includes('@') ? params.userEmail.trim().toLowerCase() : '';
     const rawTarget = String(params.userId || cleanEmail || params.firebaseUid || '').trim();
@@ -2627,7 +2628,8 @@ class Database {
     let targetUser =
       (params.userId ? this.findUserByIdentifier(params.userId) : undefined) ||
       (params.firebaseUid ? (this.findUserByFirebaseUid(params.firebaseUid) || this.findUserByIdentifier(params.firebaseUid)) : undefined) ||
-      (cleanEmail ? this.findUserByEmail(cleanEmail) : undefined);
+      (cleanEmail ? this.findUserByEmail(cleanEmail) : undefined) ||
+      (rawTarget ? this.findUserByPhone(rawTarget) : undefined);
 
     if (!targetUser && (cleanEmail || params.firebaseUid || params.userId)) {
       if (cleanEmail || params.firebaseUid) {
@@ -2644,8 +2646,10 @@ class Database {
     let actorCanonicalId = this.resolveCanonicalUserId(params.actorId);
     const targetAliases = this.getStrictNotificationOwnerAliases(targetUser, targetCanonicalId);
 
-    // Avoid self-notifications across aliases for engagement events (system/monetization alerts still save)
+    // Avoid self-notifications across aliases for auto-generated engagement events
+    // (explicit API push/create calls & system/monetization alerts still save)
     if (
+      !params.allowSelf &&
       (targetCanonicalId === actorCanonicalId || targetAliases.has(actorCanonicalId.toLowerCase())) &&
       params.type !== 'monetization' &&
       params.type !== 'system'
@@ -2751,6 +2755,27 @@ class Database {
           ? { ...n, userId: ownerCanonicalId, ownerId: ownerCanonicalId }
           : n;
         return this.presentNotification(normalized, baseUrl);
+      });
+  }
+
+  getAllNotifications(baseUrl: string = ''): Array<Notification & { recipientName?: string; recipientAvatar?: string }> {
+    return [...this.data.notifications]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map(n => {
+        const presented = this.presentNotification(n, baseUrl);
+        const recipientUser = this.findUserByIdentifier(
+          n.ownerId || n.userId || n.recipientEmail || n.recipientFirebaseUid
+        );
+        const recipientAvatarRaw = recipientUser ? String((recipientUser as any).avatarUrl || '') : '';
+        const recipientAvatar =
+          baseUrl && recipientAvatarRaw && !recipientAvatarRaw.startsWith('data:')
+            ? normalizeMediaBaseUrl(recipientAvatarRaw, baseUrl)
+            : recipientAvatarRaw;
+        return {
+          ...presented,
+          recipientName: recipientUser?.name || n.recipientEmail || n.ownerId || n.userId || 'User',
+          recipientAvatar,
+        };
       });
   }
 
@@ -5578,7 +5603,7 @@ class Database {
     return this.getUserSyncedProfile(user.id);
   }
 
-  getUserSyncedProfile(userIdOrEmail: string) {
+  getUserSyncedProfile(userIdOrEmail: string, baseUrl: string = '') {
     const user = this.findUserByIdentifier(userIdOrEmail);
     const targetUserId = user?.id || userIdOrEmail;
     const targetEmail = user?.email?.toLowerCase() || (userIdOrEmail.includes('@') ? userIdOrEmail.toLowerCase() : undefined);
@@ -5599,7 +5624,7 @@ class Database {
     const followers = followCounts.followers;
     const following = followCounts.following;
     const chatThreads = this.getUserChatThreads(targetUserId);
-    const notifications = this.getUserNotifications(targetUserId);
+    const notifications = this.getUserNotifications(targetUserId, baseUrl);
     const monetization = this.getMonetizationData(targetUserId);
 
     const mediaIdSet = new Set(userMedia.map(m => m.id));

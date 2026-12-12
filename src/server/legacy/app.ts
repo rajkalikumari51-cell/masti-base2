@@ -162,18 +162,22 @@ const UPDATED_FILES_CATEGORIES = {
     'src/legacy-app/components/MonetizeToolHub.tsx',
     'src/legacy-app/components/UserMonetizationCard.tsx',
     'src/legacy-app/components/CreatorChallengesManager.tsx',
+    'src/legacy-app/components/SocialChatModal.tsx',
     'src/legacy-app/components/ConnectHub.tsx',
     'src/legacy-app/components/EasyConnectWizard.tsx',
   ],
   backend_routes_and_db: [
     'src/server/legacy/db.ts',
     'src/server/legacy/routes/admin.ts',
+    'src/server/legacy/routes/auth.ts',
     'src/server/legacy/routes/social.ts',
+    'src/server/legacy/routes/videos.ts',
     'src/server/legacy/routes/challenges.ts',
     'src/server/legacy/app.ts',
   ],
   tests: [
     'src/server/legacy/services/creatorChallenge.test.ts',
+    'src/server/legacy/services/notificationIsolation.test.ts',
   ],
 };
 
