@@ -504,6 +504,54 @@ describe('Full Security Hardening Verification Suite', () => {
     });
   });
 
+  it('keeps a private video private when another user sets it as the poster of their own public post', async () => {
+    await withIsolatedDb(async () => {
+      const privFile = path.join(LOCAL_UPLOADS_DIR, 'priv_a_secret_test.mp4');
+      fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
+      fs.writeFileSync(privFile, Buffer.from('00000018ftypmp42private', 'utf-8'));
+
+      const snapshot = JSON.parse(JSON.stringify(db.__snapshot()));
+      snapshot.media_files.unshift({
+        id: 'med_pub_b_attacker',
+        userId: USER_B_ID,
+        userName: 'Creator Beta',
+        mediaType: 'video',
+        originalName: 'b_public.mp4',
+        storedName: 'pub_b_attacker_test.mp4',
+        fileUrl: '/uploads/pub_b_attacker_test.mp4',
+        videoUrl: '/uploads/pub_b_attacker_test.mp4',
+        title: 'B public post',
+        visibility: 'public',
+        createdAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      db.__hydrate(snapshot);
+      db.__dirty = false;
+
+      const tokenB = signUserToken({ id: USER_B_ID, email: 'b@example.com', role: 'user' });
+      const edit = await callApp('PUT', '/api/v1/media/med_pub_b_attacker', { Authorization: `Bearer ${tokenB}` }, {
+        posterUrl: '/uploads/priv_a_secret_test.mp4',
+        thumbnailUrl: '/uploads/priv_a_secret_test.mp4',
+      });
+      expect(edit.status).toBeLessThan(500);
+
+      const stateFile = '/tmp/mastibase_state.json';
+      const prevDisk = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, 'utf-8') : null;
+      fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+      try {
+        const anonymous = await handleLegacy(new Request('https://test.local/uploads/priv_a_secret_test.mp4'));
+        expect(anonymous.status).toBe(403);
+        const asUserB = await handleLegacy(
+          new Request('https://test.local/uploads/priv_a_secret_test.mp4', { headers: { 'x-api-key': USER_B_KEY } })
+        );
+        expect(asUserB.status).toBe(403);
+      } finally {
+        if (fs.existsSync(privFile)) fs.unlinkSync(privFile);
+        if (prevDisk !== null) fs.writeFileSync(stateFile, prevDisk);
+        else if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
+      }
+    });
+  });
+
   it('deletes only media-owned files, never caller-selected poster or soundtrack files', async () => {
     await withIsolatedDb(async () => {
       db.consumeDeletedUploadKeys();

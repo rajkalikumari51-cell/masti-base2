@@ -466,6 +466,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (cleanName) {
         await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
       }
+      // Saved data is reconnected only after the email's owner proves it is theirs:
+      // typing an email is not proof, so no session is requested until it is verified.
+      if (!cred.user.emailVerified) {
+        await sendEmailVerification(cred.user).catch(() => {});
+        await firebaseSignOut(auth).catch(() => {});
+        return {
+          success: false,
+          code: 'auth/email-not-verified',
+          error: 'Naya password save ho gaya. Verification link aapke email par bhej diya gaya hai — pehle email verify karein, phir Sign In karein. Uske baad aapka purana data wapas jud jayega.'
+        };
+      }
       const idToken = await cred.user.getIdToken(true);
       return await loginWithFirebase(
         idToken,

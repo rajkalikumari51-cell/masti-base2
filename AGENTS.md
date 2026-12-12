@@ -52,3 +52,6 @@ use the editor.
 - Treat an `ADMIN_API_KEY` shorter than 16 characters as unset everywhere, so a truncated secret can never become the owner's master key.
 - Follower/following list routes are readable by any signed-in user; non-owner viewers receive entries through `toPublicFollowEntry` (public profile fields only, email-like values scrubbed), because profile counts are public and other apps list them on every profile.
 - Store comment likes on the comment record (`likedBy`) and expose only `likesCount`/`isLiked` per viewer through `presentComment`, so likes persist across devices without leaking liker IDs.
+- Decide `/uploads` access through `resolveStorageKeyOwner`: the record a file was saved for (storedName, quality, HLS files) controls it, and among posts that only reference a file the oldest wins, so pointing a public post at someone's private file can never unlock it.
+- Stage chunked-upload parts only through `stageUploadChunk`: it binds an upload to the account that started it, caps size as parts arrive, limits unfinished uploads per account and clears abandoned ones; these temporary parts are not app data.
+- Account recovery must never request a session before the email is verified; the client sends the verification link and signs out, and the server keeps rejecting unverified emails before any account lookup.

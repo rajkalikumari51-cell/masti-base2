@@ -541,7 +541,7 @@ router.post('/upload-chunk', authenticate, async (req: AuthenticatedRequest, res
       return res.status(400).json({ success: false, error: 'Missing chunk binary payload.' });
     }
     const bytes = new Uint8Array(await (chunkField as File).arrayBuffer());
-    await (req as any)._saveUploadChunk(uploadId, chunkIndex, totalChunks, bytes);
+    await (req as any)._saveUploadChunk(uploadId, chunkIndex, totalChunks, bytes, req.user!.id);
     return res.status(200).json({ success: true, uploadId, chunkIndex, totalChunks });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 400;
@@ -575,7 +575,7 @@ router.post('/upload-complete', authenticate, async (req: AuthenticatedRequest, 
 
     const ext = path.extname(originalName).toLowerCase() || '.mp4';
     const storedName = sanitizeUploadFilename(originalName, 'mb', ext);
-    const assembled = await (req as any)._assembleUploadChunks(uploadId, totalChunks, storedName, incomingMime);
+    const assembled = await (req as any)._assembleUploadChunks(uploadId, totalChunks, storedName, incomingMime, req.user!.id);
 
     let userId = req.user!.id;
     let userName = req.user!.name || 'Masti Creator';

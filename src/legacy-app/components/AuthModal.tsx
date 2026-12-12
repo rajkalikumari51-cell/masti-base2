@@ -232,7 +232,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, initialMo
               <p className="font-bold text-amber-300">Deleted Firebase Account Recovery</p>
               <p className="mt-0.5 text-[11px] leading-relaxed text-amber-100/90">
                 {recoveryNotice ||
-                  'Agar aapka Gmail Firebase se delete ho gaya tha, toh wahi Gmail aur apna naya password daal kar re-register karein. Aapka sara purana data aur API key recover ho jayega.'}
+                  'Agar aapka Gmail Firebase se delete ho gaya tha, toh wahi Gmail aur apna naya password daal kar re-register karein. Email par aaya verification link kholne ke baad Sign In karein — tab aapka sara purana data aur API key recover ho jayega.'}
               </p>
             </div>
           </div>

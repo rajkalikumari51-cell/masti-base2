@@ -22,6 +22,8 @@ import {
   type ServerStorageBridge,
 } from "./services/serverAutoQuality";
 import { verifyFirebaseIdToken } from "./services/firebaseVerify";
+import { resolveStorageKeyOwner } from "./services/mediaKeyOwnership";
+import { assertUploadOwner, stageUploadChunk } from "./services/chunkStaging";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -111,63 +113,20 @@ function listMediaStorageKeys(media: any): string[] {
 }
 
 function resolveMediaForStorageKey(safeKey: string): ResolvedMediaAccess {
+  // The record a file was saved for decides who may read it; a post that only
+  // points at the file (poster, soundtrack, file link) can never override that.
+  const controlling = resolveStorageKeyOwner(db.getAllMedia(), safeKey);
+  if (controlling.found) return controlling;
+
   const encodedKey = safeKey.split("/").map(encodeURIComponent).join("/");
   const suffixPlain = `/uploads/${safeKey}`;
   const suffixEncoded = `/uploads/${encodedKey}`;
-
-  const matchesUrl = (raw?: string) => {
-    if (!raw || typeof raw !== "string") return false;
-    const withoutQuery = (raw.split("?")[0] ?? "").split("#")[0] ?? "";
-    return withoutQuery.endsWith(suffixPlain) || withoutQuery.endsWith(suffixEncoded);
-  };
-
-  for (const media of db.getAllMedia()) {
-    let referencesKey =
-      media.storedName === safeKey ||
-      matchesUrl(media.fileUrl) ||
-      matchesUrl(media.videoUrl) ||
-      matchesUrl(media.posterUrl) ||
-      matchesUrl(media.thumbnailUrl) ||
-      matchesUrl(media.music?.url);
-
-    if (!referencesKey && media.qualityFiles) {
-      referencesKey = Object.values(media.qualityFiles).some((v) => v === safeKey);
-    }
-
-    if (!referencesKey && media.hlsFiles) {
-      for (const entry of Object.values(media.hlsFiles)) {
-        if (!entry) continue;
-        if (
-          entry.playlist === safeKey ||
-          entry.initSegment === safeKey ||
-          (Array.isArray(entry.segments) && entry.segments.includes(safeKey))
-        ) {
-          referencesKey = true;
-          break;
-        }
-      }
-    }
-
-    if (referencesKey) {
-      return {
-        found: true,
-        isPrivate: media.visibility === "private",
-        ownerId: media.userId,
-        mediaId: media.id,
-        tokenVersion: Math.max(1, Math.floor(Number((media as any).tokenVersion) || 1)),
-      };
-    }
-  }
-
   for (const user of db.getUsers()) {
-    if (matchesUrl((user as any).avatarUrl)) {
-      return {
-        found: true,
-        isPrivate: false,
-        ownerId: user.id,
-        mediaId: "",
-        tokenVersion: 1,
-      };
+    const raw = (user as any).avatarUrl;
+    if (!raw || typeof raw !== "string") continue;
+    const withoutQuery = (raw.split("?")[0] ?? "").split("#")[0] ?? "";
+    if (withoutQuery.endsWith(suffixPlain) || withoutQuery.endsWith(suffixEncoded)) {
+      return { found: true, isPrivate: false, ownerId: user.id, mediaId: "", tokenVersion: 1 };
     }
   }
 
@@ -862,7 +821,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
         const bytes = await readUploadBuffer(name);
         return new TextDecoder().decode(bytes);
       },
-      _saveUploadChunk: async (uploadId: string, chunkIndex: number, totalChunks: number, bytes: Uint8Array) => {
+      _saveUploadChunk: async (uploadId: string, chunkIndex: number, totalChunks: number, bytes: Uint8Array, ownerId: string) => {
         const badReq = (msg: string, code = 400) => {
           const e: any = new Error(msg);
           e.statusCode = code;
@@ -880,10 +839,17 @@ export async function handleLegacy(request: Request): Promise<Response> {
         const chunkRelPath = `${uploadId}/part_${chunkIndex}`;
         const chunkPath = resolveContainedPath(LOCAL_CHUNKS_DIR, chunkRelPath);
         if (!chunkPath) throw badReq("Chunk path escaped storage root");
-        fs.mkdirSync(path.dirname(chunkPath), { recursive: true });
-        fs.writeFileSync(chunkPath, Buffer.from(bytes));
+        // Unfinished uploads are owned, size-capped as parts arrive and cleared when abandoned.
+        stageUploadChunk({
+          root: LOCAL_CHUNKS_DIR,
+          uploadDir: path.dirname(chunkPath),
+          chunkPath,
+          ownerId,
+          bytes,
+          maxUploadBytes: MAX_UPLOAD_FILE_BYTES,
+        });
       },
-      _assembleUploadChunks: async (uploadId: string, totalChunks: number, storedName: string, mimeType: string) => {
+      _assembleUploadChunks: async (uploadId: string, totalChunks: number, storedName: string, mimeType: string, ownerId: string) => {
         const badReq = (msg: string, code = 400) => {
           const e: any = new Error(msg);
           e.statusCode = code;
@@ -902,6 +868,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
         }
         const chunkDir = resolveContainedPath(LOCAL_CHUNKS_DIR, uploadId);
         if (!chunkDir) throw badReq("Chunk dir escaped storage root");
+        assertUploadOwner(chunkDir, ownerId);
 
         const partPaths: string[] = [];
         let totalSize = 0;
