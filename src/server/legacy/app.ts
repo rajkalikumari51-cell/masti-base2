@@ -49,7 +49,21 @@ const getApiRootDiscovery = (req: express.Request) => {
       customAdUnits: admob.customAdUnits || [],
       adFrequency: admob.adFrequency || 4,
       reelsAdFrequency: admob.adFrequency || 4,
-      testMode: Boolean(admob.testMode)
+      testMode: Boolean(admob.testMode),
+      isVideoCallingEnabled: Boolean(admob.isVideoCallingEnabled ?? true),
+      isAudioCallingEnabled: Boolean(admob.isAudioCallingEnabled ?? true),
+      isUploadAllowed: Boolean(admob.isUploadAllowed ?? true),
+      isLiveStreamingEnabled: Boolean(admob.isLiveStreamingEnabled),
+      isVirtualGiftingEnabled: Boolean(admob.isVirtualGiftingEnabled),
+      isCoinStoreEnabled: Boolean(admob.isCoinStoreEnabled),
+      isBadgesEnabled: Boolean(admob.isBadgesEnabled),
+      isSubscriptionsEnabled: Boolean(admob.isSubscriptionsEnabled),
+      isStarsEnabled: Boolean(admob.isStarsEnabled),
+      isPremiumGoldEnabled: Boolean(admob.isPremiumGoldEnabled),
+      isVerificationEnabled: Boolean(admob.isVerificationEnabled ?? true),
+      isReferralEnabled: Boolean(admob.isReferralEnabled),
+      isMaintenanceMode: Boolean(admob.isMaintenanceMode),
+      forceUpdate: Boolean(admob.forceUpdate)
     },
     stats: {
       totalVideos: stats.totalVideos,
