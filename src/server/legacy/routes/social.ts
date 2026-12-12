@@ -205,6 +205,7 @@ router.put('/user/sync', authenticate, handleUserSync);
 router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifier', '/users/:identifier/profile', '/:identifier/profile'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { identifier } = req.params;
+    const baseUrl = getTrustedBaseUrl(req);
     const foundUser = db.findUserByIdentifier(identifier);
     const targetUserId = foundUser?.id || identifier;
     const isPrivileged = Boolean(
@@ -216,8 +217,8 @@ router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifie
     );
 
     if (isPrivileged) {
-      const profile = db.getUserSyncedProfile(targetUserId);
-      if (!foundUser && profile.uploadedMedia.length === 0 && profile.followers.length === 0 && profile.following.length === 0) {
+      const profile = db.getUserSyncedProfile(targetUserId, baseUrl);
+      if (!foundUser && profile.uploadedMedia.length === 0 && profile.followers.length === 0 && profile.following.length === 0 && profile.notifications.length === 0) {
         return res.status(404).json({ success: false, error: 'User not found on Masti Bash Cloud' });
       }
       return res.json({
@@ -248,6 +249,7 @@ router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifie
 router.get(['/:identifier/synced', '/user/:identifier/synced-profile', '/users/:identifier/synced-profile'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { identifier } = req.params;
+    const baseUrl = getTrustedBaseUrl(req);
     const foundUser = db.findUserByIdentifier(identifier);
     const targetUserId = foundUser?.id || identifier;
     const isPrivileged = Boolean(
@@ -265,7 +267,7 @@ router.get(['/:identifier/synced', '/user/:identifier/synced-profile', '/users/:
       });
     }
 
-    const profile = db.getUserSyncedProfile(targetUserId);
+    const profile = db.getUserSyncedProfile(targetUserId, baseUrl);
     const user = profile.user;
 
     const isVerified = Boolean(user?.isVerified);
@@ -1000,9 +1002,30 @@ const ALLOWED_NOTIFICATION_TYPES = new Set([
   'audio_call',
 ]);
 
+const SOCIAL_ENGAGEMENT_NOTIF_TYPES = new Set([
+  'like',
+  'comment',
+  'follow',
+  'share',
+  'chat',
+  'save',
+  'video_call',
+  'audio_call',
+]);
+
 function normalizeNotificationType(raw?: unknown) {
   const val = String(raw || '').trim().toLowerCase();
-  return ALLOWED_NOTIFICATION_TYPES.has(val) ? (val as any) : 'system';
+  if (ALLOWED_NOTIFICATION_TYPES.has(val)) return val as any;
+  if (val.includes('like') || val === 'heart' || val === 'reaction') return 'like';
+  if (val.includes('comment') || val === 'reply' || val === 'mention' || val === 'tag') return 'comment';
+  if (val.includes('follow') || val.includes('subscribe')) return 'follow';
+  if (val.includes('share') || val.includes('repost')) return 'share';
+  if (val.includes('save') || val.includes('bookmark')) return 'save';
+  if (val.includes('chat') || val.includes('message') || val === 'dm' || val === 'direct_message') return 'chat';
+  if (val.includes('video_call') || val === 'call' || val === 'incoming_call') return 'video_call';
+  if (val.includes('audio_call') || val.includes('voice_call')) return 'audio_call';
+  if (val.includes('monetiz') || val.includes('payout') || val.includes('wallet') || val.includes('kyc') || val.includes('earning')) return 'monetization';
+  return 'system';
 }
 
 function resolveNotificationTargetForAccess(rawParam: string, req: AuthenticatedRequest): { allowed: boolean; targetId: string } {
@@ -1017,6 +1040,48 @@ function resolveNotificationTargetForAccess(rawParam: string, req: Authenticated
   const allowed = req.user!.role === 'admin' || isOwner;
   return { allowed, targetId };
 }
+
+// Admin-only: view all permanently saved notifications across MastiBase & Masti Video App
+router.get('/notifications/all', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const baseUrl = getTrustedBaseUrl(req);
+    const notifications = db.getAllNotifications(baseUrl);
+    return res.json({
+      success: true,
+      count: notifications.length,
+      unreadCount: notifications.filter(n => !n.isRead).length,
+      data: notifications,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to get all notifications' });
+  }
+});
+
+// Get notifications for current user (or delegated userId/email for Admin API key)
+router.get('/notifications', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const requestedParam = canAdminDelegate(req)
+      ? ((req.query?.userId || req.query?.ownerId || req.query?.targetUserId || req.query?.uid || req.query?.firebaseUid || req.query?.userEmail || req.query?.email || req.headers['x-user-id'] || req.headers['x-user-email'] || req.user!.id) as string)
+      : req.user!.id;
+    const { allowed, targetId } = resolveNotificationTargetForAccess(String(requestedParam), req);
+    if (!allowed) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
+    }
+    const baseUrl = getTrustedBaseUrl(req);
+    const notifications = db.getUserNotifications(targetId, baseUrl);
+    const unreadCount = db.getUnreadNotificationsCount(targetId);
+    return res.json({
+      success: true,
+      userId: targetId,
+      ownerId: targetId,
+      unreadCount,
+      count: notifications.length,
+      data: notifications
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to get notifications' });
+  }
+});
 
 // Get notifications for a user (Protected: Owner or Admin only — strictly isolated to owner inbox)
 router.get('/notifications/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
@@ -1051,6 +1116,23 @@ router.post('/notifications/read/:notificationId', authenticate, (req: Authentic
     return res.json({ success: updated, message: updated ? 'Marked read' : 'Notification not found' });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message || 'Failed to mark notification read' });
+  }
+});
+
+// Mark all notifications read for current/delegated user (without :userId param)
+router.post('/notifications/read-all', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const requestedParam = canAdminDelegate(req)
+      ? ((req.body?.userId || req.query?.userId || req.headers['x-user-id'] || req.user!.id) as string)
+      : req.user!.id;
+    const { allowed, targetId } = resolveNotificationTargetForAccess(String(requestedParam), req);
+    if (!allowed) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
+    }
+    const updated = db.markAllNotificationsRead(targetId);
+    return res.json({ success: true, updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to mark all notifications read' });
   }
 });
 
@@ -1100,6 +1182,23 @@ router.delete('/notifications/:userId/:notificationId', authenticate, (req: Auth
   }
 });
 
+// Clear / Delete all notifications for current/delegated user (without :userId param)
+router.delete('/notifications', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const requestedParam = canAdminDelegate(req)
+      ? ((req.query?.userId || req.body?.userId || req.headers['x-user-id'] || req.user!.id) as string)
+      : req.user!.id;
+    const { allowed, targetId } = resolveNotificationTargetForAccess(String(requestedParam), req);
+    if (!allowed) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
+    }
+    db.clearNotifications(targetId);
+    return res.json({ success: true, message: 'Notifications cleared successfully' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to clear notifications' });
+  }
+});
+
 // Clear / Delete all notifications for a user (Protected: Owner or Admin only)
 router.delete('/notifications/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -1124,6 +1223,11 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
       body.recipientId ||
       body.targetUserId ||
       body.userId ||
+      body.ownerId ||
+      body.toUserId ||
+      body.targetId ||
+      body.creatorId ||
+      body.receiverId ||
       body.uid ||
       body.firebaseUid ||
       (canDelegate ? req.headers['x-user-id'] : undefined)
@@ -1132,6 +1236,7 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
       body.recipientEmail ||
       body.userEmail ||
       body.email ||
+      body.toEmail ||
       (rawTargetId && String(rawTargetId).includes('@') ? rawTargetId : undefined) ||
       (canDelegate ? req.headers['x-user-email'] : undefined)
     ) as string | undefined;
@@ -1149,14 +1254,17 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
       return res.status(400).json({ success: false, error: 'Recipient userId/email and title or message are required' });
     }
 
-    if (!canDelegate && req.user!.role !== 'admin') {
+    const isPrivileged = canDelegate || req.user!.role === 'admin';
+    if (!isPrivileged) {
       const isSelf = db.isSelfTarget(req.user, {
         id: rawTargetId,
         userId: rawTargetId,
         email: rawTargetEmail,
         firebaseUid: rawTargetFbUid,
       });
-      if (!isSelf) {
+      // Non-admin authenticated users may send genuine social engagement alerts to creators,
+      // but may never dispatch system/monetization alerts on behalf of the platform.
+      if (!isSelf && !SOCIAL_ENGAGEMENT_NOTIF_TYPES.has(notifType)) {
         return res.status(403).json({ success: false, error: 'Access denied' });
       }
     }
@@ -1166,7 +1274,7 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
       (rawTargetFbUid ? (db.findUserByFirebaseUid(String(rawTargetFbUid)) || db.findUserByIdentifier(String(rawTargetFbUid))) : undefined) ||
       (rawTargetEmail ? db.findUserByEmail(String(rawTargetEmail)) : undefined);
 
-    if (!resolvedTargetUser && canDelegate && (rawTargetEmail || rawTargetFbUid)) {
+    if (!resolvedTargetUser && isPrivileged && (rawTargetEmail || rawTargetFbUid)) {
       resolvedTargetUser = db.resolveOrSyncActor({
         userId: rawTargetId ? String(rawTargetId) : undefined,
         firebaseUid: rawTargetFbUid ? String(rawTargetFbUid) : undefined,
@@ -1177,17 +1285,21 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
 
     const targetId = resolvedTargetUser?.id || (rawTargetId ? resolveCanonicalUserId(String(rawTargetId)) : resolveCanonicalUserId(String(rawTargetEmail || rawTargetFbUid)));
 
-    if (req.user!.role !== 'admin' && targetId !== req.user!.id) {
-      return res.status(403).json({ success: false, error: 'Access denied' });
+    // Always force non-admin callers to be the real actor (never spoof Admin or another sender)
+    let actorId = req.user!.id;
+    let actorName = (req.user!.name || 'Masti User') as string;
+    let actorAvatar: string | undefined = ((req.user as any)?.avatarUrl || undefined) as string | undefined;
+
+    if (isPrivileged) {
+      actorName = (body.actorName || body.senderName || req.user!.name || 'Masti User') as string;
+      actorAvatar = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
     }
 
-    // Resolve actor strictly from explicit actor fields (never confuse recipient userId with actorId)
-    let actorId = req.user!.id;
-    let actorName = (body.actorName || body.senderName || req.user!.name || 'Masti User') as string;
-    let actorAvatar: string | undefined = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
-
     if (canDelegate) {
-      const explicitActorId = (body.actorId || body.senderId || body.fromUserId || body.actorEmail || body.senderEmail) as string | undefined;
+      const headerActorFallback = req.headers['x-user-id'] && !db.isSelfTarget({ id: targetId } as any, String(req.headers['x-user-id']))
+        ? String(req.headers['x-user-id'])
+        : undefined;
+      const explicitActorId = (body.actorId || body.senderId || body.fromUserId || body.actorEmail || body.senderEmail || headerActorFallback) as string | undefined;
       if (explicitActorId) {
         const cleanExplicit = String(explicitActorId).trim();
         const actorUser = db.findUserByIdentifier(cleanExplicit);
@@ -1209,10 +1321,8 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
       } else {
         const rawActorName = String(body.actorName || body.senderName || '').trim();
         const isAdminNamed =
-          !rawActorName ||
           rawActorName.toLowerCase() === 'admin' ||
           rawActorName.toLowerCase().includes('admin') ||
-          rawActorName.toLowerCase() === 'masti video' ||
           rawActorName.toLowerCase() === 'masti bash' ||
           rawActorName.toLowerCase() === 'mastibase';
 
@@ -1222,7 +1332,7 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
           actorAvatar = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
         } else {
           actorId = 'usr_masti_video_system';
-          actorName = rawActorName;
+          actorName = rawActorName || 'Masti User';
           actorAvatar = body.actorAvatar as string | undefined;
         }
       }
@@ -1240,7 +1350,8 @@ router.post(['/notifications/create', '/notifications', '/notifications/push'], 
       title: finalTitle,
       message: finalMessage,
       mediaId: body.mediaId,
-      mediaThumbnail: body.mediaThumbnail
+      mediaThumbnail: body.mediaThumbnail,
+      allowSelf: true
     });
 
     if (!notif) {

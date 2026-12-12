@@ -8,8 +8,8 @@ import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
 const router = Router();
 
-function buildAuthUserResponse(user: any) {
-  const synced = db.getUserSyncedProfile(user.id);
+function buildAuthUserResponse(user: any, baseUrl: string = '') {
+  const synced = db.getUserSyncedProfile(user.id, baseUrl);
   const syncedUser = synced?.user;
   const monetization = synced?.monetization || db.getMonetizationData(user.id);
   return {
@@ -138,7 +138,7 @@ router.post('/login', (req, res) => {
       { expiresIn: '365d' }
     );
 
-    const payload = buildAuthUserResponse(user);
+    const payload = buildAuthUserResponse(user, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       message: 'Login successful',
@@ -213,7 +213,7 @@ router.post('/google', async (req, res) => {
       { expiresIn: '365d' }
     );
 
-    const payload = buildAuthUserResponse(user);
+    const payload = buildAuthUserResponse(user, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       message: 'Google sign-in successful',
@@ -272,7 +272,7 @@ router.post('/phone', async (req, res) => {
       { expiresIn: '365d' }
     );
 
-    const payload = buildAuthUserResponse(user);
+    const payload = buildAuthUserResponse(user, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       message: 'Phone login successful',
@@ -390,7 +390,7 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
       { expiresIn: '365d' }
     );
 
-    const payload = buildAuthUserResponse(user);
+    const payload = buildAuthUserResponse(user, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       message: 'User authenticated and synced by email with Masti Bash Cloud',
@@ -463,7 +463,7 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
     preserveExistingAvatar: true,
   });
   const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, getJwtSecret(), { expiresIn: '365d' });
-  const payload = buildAuthUserResponse(user);
+  const payload = buildAuthUserResponse(user, getTrustedBaseUrl(req));
   return res.json({
     success: true,
     token,
@@ -572,7 +572,7 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
       { expiresIn: '365d' }
     );
 
-    const payload = buildAuthUserResponse(user);
+    const payload = buildAuthUserResponse(user, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       recoveredAccount: wasRecoveredFromDeletedFirebase || Boolean(existingBeforeSync),
@@ -625,7 +625,7 @@ router.get(['/me', '/profile'], authenticate, (req: AuthenticatedRequest, res: R
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
-  const payload = buildAuthUserResponse(req.user);
+  const payload = buildAuthUserResponse(req.user, getTrustedBaseUrl(req));
   return res.json({
     success: true,
     data: payload.synced,

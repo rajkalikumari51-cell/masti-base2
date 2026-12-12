@@ -942,7 +942,7 @@ router.delete('/:id', authenticate, (req: AuthenticatedRequest, res: Response) =
 // GET /api/videos/social/profile/me - Authenticated user complete profile
 router.get('/social/profile/me', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const profile = db.getUserSyncedProfile(req.user!.id);
+    const profile = db.getUserSyncedProfile(req.user!.id, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       data: profile,
@@ -1005,7 +1005,7 @@ router.get('/social/profile/:userId', authenticate, (req: AuthenticatedRequest, 
         }
       });
     }
-    const profile = db.getUserSyncedProfile(resolvedId);
+    const profile = db.getUserSyncedProfile(resolvedId, getTrustedBaseUrl(req));
     return res.json({
       success: true,
       data: profile
@@ -1622,6 +1622,8 @@ function resolveNotificationOwnerId(req: AuthenticatedRequest): string {
   if (canAdminDelegate(req)) {
     const rawId = (
       req.query?.userId ||
+      req.query?.ownerId ||
+      req.query?.targetUserId ||
       req.query?.uid ||
       req.query?.firebaseUid ||
       req.headers['x-user-id'] ||
@@ -1664,15 +1666,47 @@ router.get('/social/notifications', authenticate, (req: AuthenticatedRequest, re
   }
 });
 
+const SOCIAL_VIDEO_NOTIF_TYPES = new Set([
+  'like',
+  'comment',
+  'follow',
+  'share',
+  'chat',
+  'save',
+  'video_call',
+  'audio_call',
+]);
+
+function normalizeVideoNotifType(raw?: unknown) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (ALLOWED_VIDEO_NOTIF_TYPES.has(val)) return val as any;
+  if (val.includes('like') || val === 'heart' || val === 'reaction') return 'like';
+  if (val.includes('comment') || val === 'reply' || val === 'mention' || val === 'tag') return 'comment';
+  if (val.includes('follow') || val.includes('subscribe')) return 'follow';
+  if (val.includes('share') || val.includes('repost')) return 'share';
+  if (val.includes('save') || val.includes('bookmark')) return 'save';
+  if (val.includes('chat') || val.includes('message') || val === 'dm' || val === 'direct_message') return 'chat';
+  if (val.includes('video_call') || val === 'call' || val === 'incoming_call') return 'video_call';
+  if (val.includes('audio_call') || val.includes('voice_call')) return 'audio_call';
+  if (val.includes('monetiz') || val.includes('payout') || val.includes('wallet') || val.includes('kyc') || val.includes('earning')) return 'monetization';
+  return 'system';
+}
+
 router.post(['/social/notifications', '/social/notifications/create', '/social/notifications/push'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const body = req.body || {};
     const canDelegate = canAdminDelegate(req);
+    const isPrivileged = canDelegate || req.user!.role === 'admin';
 
     const rawTargetId = (
       body.recipientId ||
       body.targetUserId ||
       body.userId ||
+      body.ownerId ||
+      body.toUserId ||
+      body.targetId ||
+      body.creatorId ||
+      body.receiverId ||
       body.uid ||
       body.firebaseUid ||
       (canDelegate ? req.headers['x-user-id'] : undefined)
@@ -1681,25 +1715,13 @@ router.post(['/social/notifications', '/social/notifications/create', '/social/n
       body.recipientEmail ||
       body.userEmail ||
       body.email ||
+      body.toEmail ||
       (rawTargetId && String(rawTargetId).includes('@') ? rawTargetId : undefined) ||
       (canDelegate ? req.headers['x-user-email'] : undefined)
     ) as string | undefined;
     const rawTargetFbUid = (body.firebaseUid || body.uid) as string | undefined;
 
-    if (!canDelegate && req.user!.role !== 'admin' && (rawTargetId || rawTargetEmail || rawTargetFbUid)) {
-      const isSelf = db.isSelfTarget(req.user, {
-        id: rawTargetId,
-        userId: rawTargetId,
-        email: rawTargetEmail,
-        firebaseUid: rawTargetFbUid,
-      });
-      if (!isSelf) {
-        return res.status(403).json({ success: false, error: 'Access denied' });
-      }
-    }
-
-    const rawType = String(body.type || '').trim().toLowerCase();
-    const notifType = ALLOWED_VIDEO_NOTIF_TYPES.has(rawType) ? (rawType as any) : 'system';
+    const notifType = normalizeVideoNotifType(body.type);
     const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
     const cleanMessage = typeof body.message === 'string' ? body.message.trim() : (typeof body.body === 'string' ? body.body.trim() : '');
     const finalTitle = cleanTitle || (cleanMessage ? `${notifType.replace('_', ' ').toUpperCase()} Notification` : '');
@@ -1709,17 +1731,29 @@ router.post(['/social/notifications', '/social/notifications/create', '/social/n
       return res.status(400).json({ success: false, error: 'Notification title or message is required' });
     }
 
+    if (!isPrivileged && (rawTargetId || rawTargetEmail || rawTargetFbUid)) {
+      const isSelf = db.isSelfTarget(req.user, {
+        id: rawTargetId,
+        userId: rawTargetId,
+        email: rawTargetEmail,
+        firebaseUid: rawTargetFbUid,
+      });
+      if (!isSelf && !SOCIAL_VIDEO_NOTIF_TYPES.has(notifType)) {
+        return res.status(403).json({ success: false, error: 'Access denied' });
+      }
+    }
+
     let targetId = req.user!.id;
     let targetEmail = req.user!.email;
     let targetFbUid = req.user!.firebaseUid;
     let targetName = req.user!.name;
 
-    if (canDelegate && (rawTargetId || rawTargetEmail || rawTargetFbUid)) {
+    if (rawTargetId || rawTargetEmail || rawTargetFbUid) {
       let targetUser =
         (rawTargetId ? db.findUserByIdentifier(String(rawTargetId)) : undefined) ||
         (rawTargetFbUid ? (db.findUserByFirebaseUid(String(rawTargetFbUid)) || db.findUserByIdentifier(String(rawTargetFbUid))) : undefined) ||
         (rawTargetEmail ? db.findUserByEmail(String(rawTargetEmail)) : undefined);
-      if (!targetUser && (rawTargetEmail || rawTargetFbUid)) {
+      if (!targetUser && isPrivileged && (rawTargetEmail || rawTargetFbUid)) {
         targetUser = db.resolveOrSyncActor({
           userId: rawTargetId ? String(rawTargetId) : undefined,
           firebaseUid: rawTargetFbUid ? String(rawTargetFbUid) : undefined,
@@ -1734,10 +1768,19 @@ router.post(['/social/notifications', '/social/notifications/create', '/social/n
     }
 
     let actorId = req.user!.id;
-    let actorName = (body.actorName || body.senderName || req.user!.name || 'Masti User') as string;
-    let actorAvatar: string | undefined = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
+    let actorName = (req.user!.name || 'Masti User') as string;
+    let actorAvatar: string | undefined = ((req.user as any)?.avatarUrl || undefined) as string | undefined;
+
+    if (isPrivileged) {
+      actorName = (body.actorName || body.senderName || req.user!.name || 'Masti User') as string;
+      actorAvatar = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
+    }
+
     if (canDelegate) {
-      const explicitActorId = (body.actorId || body.senderId || body.fromUserId || body.actorEmail || body.senderEmail) as string | undefined;
+      const headerActorFallback = req.headers['x-user-id'] && !db.isSelfTarget({ id: targetId } as any, String(req.headers['x-user-id']))
+        ? String(req.headers['x-user-id'])
+        : undefined;
+      const explicitActorId = (body.actorId || body.senderId || body.fromUserId || body.actorEmail || body.senderEmail || headerActorFallback) as string | undefined;
       if (explicitActorId) {
         const cleanExplicit = String(explicitActorId).trim();
         const actorUser = db.findUserByIdentifier(cleanExplicit);
@@ -1759,10 +1802,8 @@ router.post(['/social/notifications', '/social/notifications/create', '/social/n
       } else {
         const rawActorName = String(body.actorName || body.senderName || '').trim();
         const isAdminNamed =
-          !rawActorName ||
           rawActorName.toLowerCase() === 'admin' ||
           rawActorName.toLowerCase().includes('admin') ||
-          rawActorName.toLowerCase() === 'masti video' ||
           rawActorName.toLowerCase() === 'masti bash' ||
           rawActorName.toLowerCase() === 'mastibase';
 
@@ -1772,7 +1813,7 @@ router.post(['/social/notifications', '/social/notifications/create', '/social/n
           actorAvatar = (body.actorAvatar || (req.user as any)?.avatarUrl) as string | undefined;
         } else {
           actorId = 'usr_masti_video_system';
-          actorName = rawActorName;
+          actorName = rawActorName || 'Masti User';
           actorAvatar = body.actorAvatar as string | undefined;
         }
       }
@@ -1791,6 +1832,7 @@ router.post(['/social/notifications', '/social/notifications/create', '/social/n
       message: finalMessage,
       mediaId: body.mediaId,
       mediaThumbnail: body.mediaThumbnail,
+      allowSelf: true,
     });
 
     if (!notif) {
