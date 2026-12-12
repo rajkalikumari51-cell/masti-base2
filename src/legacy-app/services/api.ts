@@ -815,6 +815,14 @@ export const api = {
     return parseSafeJson(res);
   },
 
+  // Owner/admin view: every saved notification across all accounts
+  getAllNotificationsAdmin: async () => {
+    const res = await apiFetch('/api/v1/social/notifications/all', {
+      headers: getAuthHeaders()
+    });
+    return parseSafeJson(res);
+  },
+
   markNotificationRead: async (notificationId: string) => {
     const res = await apiFetch(`/api/v1/social/notifications/read/${encodeURIComponent(notificationId)}`, {
       method: 'POST',

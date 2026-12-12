@@ -334,8 +334,8 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     if (!silent) setLoadingNotifs(true);
     try {
       const [ownRes, allRes] = await Promise.all([
-        api.getNotifications(targetUserId),
-        isAdmin ? api.getAllNotificationsAdmin() : Promise.resolve(null),
+        api.getNotifications(targetUserId).catch(() => null),
+        isAdmin ? api.getAllNotificationsAdmin().catch(() => null) : Promise.resolve(null),
       ]);
       if (ownRes?.success && Array.isArray(ownRes.data)) {
         setNotifications(ownRes.data);
