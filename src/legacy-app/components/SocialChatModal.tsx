@@ -91,9 +91,22 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
 
   // Notifications State
   const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [allSavedNotifications, setAllSavedNotifications] = useState<Notification[]>([]);
+  const [notifViewScope, setNotifViewScope] = useState<'all' | 'mine'>(isAdmin ? 'all' : 'mine');
+  const hasManualNotifScopeRef = useRef(false);
   const [unreadNotifCount, setUnreadNotifCount] = useState<number>(0);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
   const [failedAvatarKeys, setFailedAvatarKeys] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    hasManualNotifScopeRef.current = false;
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!hasManualNotifScopeRef.current) {
+      setNotifViewScope(isAdmin ? 'all' : 'mine');
+    }
+  }, [isAdmin, user?.id]);
 
   // Support Tickets State
   const [supportTickets, setSupportTickets] = useState<any[]>([]);
@@ -197,7 +210,7 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
         document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
-  }, [isOpen, user?.id, defaultRecipientId]);
+  }, [isOpen, user?.id, user?.email, isAdmin, defaultRecipientId]);
 
   const loadSupportTickets = async () => {
     setLoadingTickets(true);
@@ -219,6 +232,9 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     try {
       await api.clearNotifications(targetUserId);
       setNotifications([]);
+      setAllSavedNotifications(prev =>
+        prev.filter(n => n.ownerId !== targetUserId && n.userId !== targetUserId)
+      );
       setUnreadNotifCount(0);
       showToast('success', 'Cleared', 'All notifications deleted successfully.');
     } catch (err: any) {
@@ -226,20 +242,21 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     }
   };
 
-  const handleDeleteNotification = async (e: React.MouseEvent, notifId: string) => {
+  const handleDeleteNotification = async (e: React.MouseEvent, notif: Notification) => {
     e.stopPropagation();
-    const targetUserId = user?.id || user?.email;
+    const targetUserId = notif.ownerId || notif.userId || user?.id || user?.email;
     if (!targetUserId) return;
     try {
-      const res = await api.deleteNotification(targetUserId, notifId);
+      const res = await api.deleteNotification(targetUserId, notif.id);
       if (res?.success) {
         setNotifications(prev => {
-          const target = prev.find(n => n.id === notifId);
+          const target = prev.find(n => n.id === notif.id);
           if (target && !target.isRead) {
             setUnreadNotifCount(c => Math.max(0, c - 1));
           }
-          return prev.filter(n => n.id !== notifId);
+          return prev.filter(n => n.id !== notif.id);
         });
+        setAllSavedNotifications(prev => prev.filter(n => n.id !== notif.id));
         showToast('success', 'Deleted', 'Notification permanently deleted.');
       } else {
         showToast('error', 'Error', res?.error || 'Failed to delete notification');
@@ -310,15 +327,22 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     const targetUserId = user?.id || user?.email;
     if (!targetUserId) {
       setNotifications([]);
+      setAllSavedNotifications([]);
       setUnreadNotifCount(0);
       return;
     }
     if (!silent) setLoadingNotifs(true);
     try {
-      const res = await api.getNotifications(targetUserId);
-      if (res.success && Array.isArray(res.data)) {
-        setNotifications(res.data);
-        setUnreadNotifCount(res.unreadCount || 0);
+      const [ownRes, allRes] = await Promise.all([
+        api.getNotifications(targetUserId),
+        isAdmin ? api.getAllNotificationsAdmin() : Promise.resolve(null),
+      ]);
+      if (ownRes?.success && Array.isArray(ownRes.data)) {
+        setNotifications(ownRes.data);
+        setUnreadNotifCount(ownRes.unreadCount || 0);
+      }
+      if (isAdmin && allRes?.success && Array.isArray(allRes.data)) {
+        setAllSavedNotifications(allRes.data);
       }
     } catch (err: any) {
       console.warn('Failed to load notifications:', err?.message);
@@ -591,7 +615,10 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
           </button>
 
           <button
-            onClick={() => setActiveTab('notifications')}
+            onClick={() => {
+              setActiveTab('notifications');
+              loadNotifications(true);
+            }}
             className={`flex items-center gap-2 px-4 py-3 text-xs font-semibold border-b-2 whitespace-nowrap transition-all ${
               activeTab === 'notifications'
                 ? 'border-indigo-500 text-indigo-400 bg-indigo-500/5'
@@ -600,9 +627,9 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
           >
             <Bell className="w-4 h-4 text-amber-400" />
             <span>Notifications</span>
-            {unreadNotifCount > 0 && (
+            {(isAdmin ? allSavedNotifications.filter(n => !n.isRead).length : unreadNotifCount) > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[9px] font-bold">
-                {unreadNotifCount}
+                {isAdmin ? allSavedNotifications.filter(n => !n.isRead).length : unreadNotifCount}
               </span>
             )}
           </button>
@@ -1098,46 +1125,94 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
         )}
 
         {/* Tab 3: Notifications Feed */}
-        {activeTab === 'notifications' && (
+        {activeTab === 'notifications' && (() => {
+          const activeNotifications = isAdmin && notifViewScope === 'all' ? allSavedNotifications : notifications;
+          return (
           <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Bell className="w-4 h-4 text-amber-400" />
-                  Live Notification Stream ({notifications.length})
+                  Live Notification Stream ({activeNotifications.length})
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Likes, Comments, Shares, Follows aur Monetization Alerts real-time server par save hote hain.
+                  Likes, Comments, Shares, Follows aur Monetization Alerts hamesha ke liye server par save hote hain.
                 </p>
               </div>
 
-              {notifications.length > 0 && (
-                <div className="flex items-center gap-2">
-                  {notifications.some(n => !n.isRead) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {isAdmin && (
+                  <div className="flex items-center rounded-lg bg-slate-950 border border-slate-800 p-0.5">
                     <button
-                      onClick={handleMarkAllRead}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs font-semibold transition-all flex items-center gap-1.5"
+                      type="button"
+                      onClick={() => {
+                        hasManualNotifScopeRef.current = true;
+                        setNotifViewScope('all');
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-all ${
+                        notifViewScope === 'all'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
                     >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Mark Read</span>
+                      All Saved ({allSavedNotifications.length})
                     </button>
-                  )}
-                  <button
-                    onClick={handleClearAllNotifications}
-                    className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 text-xs font-semibold transition-all flex items-center gap-1.5"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    <span>Clear All</span>
-                  </button>
-                </div>
-              )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hasManualNotifScopeRef.current = true;
+                        setNotifViewScope('mine');
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-all ${
+                        notifViewScope === 'mine'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      My Inbox ({notifications.length})
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => loadNotifications(false)}
+                  disabled={loadingNotifs}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-all flex items-center gap-1.5 disabled:opacity-60"
+                  title="Refresh Notifications"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingNotifs ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+
+                {(!isAdmin || notifViewScope === 'mine') && notifications.length > 0 && (
+                  <>
+                    {notifications.some(n => !n.isRead) && (
+                      <button
+                        onClick={handleMarkAllRead}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs font-semibold transition-all flex items-center gap-1.5"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Mark Read</span>
+                      </button>
+                    )}
+                    <button
+                      onClick={handleClearAllNotifications}
+                      className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 text-xs font-semibold transition-all flex items-center gap-1.5"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Clear All</span>
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
             {loadingNotifs ? (
               <div className="flex justify-center p-12">
                 <div className="w-8 h-8 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
               </div>
-            ) : notifications.length === 0 ? (
+            ) : activeNotifications.length === 0 ? (
               <div className="p-12 text-center rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
                 <Bell className="w-10 h-10 text-slate-600 mx-auto opacity-60" />
                 <h4 className="text-sm font-bold text-slate-300">No Notifications Yet</h4>
@@ -1147,10 +1222,14 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {notifications.map((notif) => (
+                {activeNotifications.map((notif) => (
                   <div
                     key={notif.id}
-                    onClick={() => handleMarkNotificationRead(notif.id)}
+                    onClick={() => {
+                      if (!isAdmin || notifViewScope === 'mine') {
+                        handleMarkNotificationRead(notif.id);
+                      }
+                    }}
                     className={`p-3.5 rounded-xl border transition-all cursor-pointer flex items-start gap-3.5 ${
                       notif.isRead
                         ? 'bg-slate-950/60 border-slate-800/80 text-slate-300'
@@ -1167,7 +1246,10 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
                           {notif.type === 'comment' && <MessageCircle className="w-3.5 h-3.5 text-indigo-400" />}
                           {notif.type === 'follow' && <UserPlus className="w-3.5 h-3.5 text-emerald-400" />}
                           {notif.type === 'share' && <Share2 className="w-3.5 h-3.5 text-cyan-400" />}
+                          {notif.type === 'save' && <CheckCircle2 className="w-3.5 h-3.5 text-teal-400" />}
                           {notif.type === 'chat' && <Send className="w-3.5 h-3.5 text-blue-400" />}
+                          {notif.type === 'video_call' && <Video className="w-3.5 h-3.5 text-purple-400" />}
+                          {notif.type === 'audio_call' && <Phone className="w-3.5 h-3.5 text-emerald-400" />}
                           {notif.type === 'monetization' && <IndianRupee className="w-3.5 h-3.5 text-emerald-400" />}
                           {notif.type === 'system' && <Sparkles className="w-3.5 h-3.5 text-amber-400" />}
                         </>
@@ -1209,7 +1291,7 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
                             type="button"
                             title="Delete notification"
                             aria-label="Delete notification"
-                            onClick={(e) => handleDeleteNotification(e, notif.id)}
+                            onClick={(e) => handleDeleteNotification(e, notif)}
                             className="p-1 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1219,19 +1301,27 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
                       <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
                         {notif.message}
                       </p>
-                      {notif.actorName && (
-                        <div className="flex items-center gap-2 mt-2 text-[10px] font-mono text-indigo-300">
-                          <span>By: {notif.actorName}</span>
-                          {notif.actorId && <span>• ID: {notif.actorId.slice(0, 10)}</span>}
-                        </div>
-                      )}
+                      <div className="flex flex-wrap items-center gap-3 mt-2 text-[10px] font-mono text-indigo-300">
+                        {notif.actorName && (
+                          <span>
+                            By: {notif.actorName}
+                            {notif.actorId ? ` (${notif.actorId.slice(0, 10)})` : ''}
+                          </span>
+                        )}
+                        {isAdmin && notifViewScope === 'all' && (notif.recipientName || notif.ownerId || notif.userId) && (
+                          <span className="text-emerald-300">
+                            To: {notif.recipientName || notif.ownerId || notif.userId}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {/* Tab 4: Help & Support Tickets */}
         {activeTab === 'support' && (

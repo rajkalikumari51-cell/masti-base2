@@ -290,11 +290,11 @@ export const ConnectHub: React.FC = () => {
 - Wallet History Endpoint: GET ${currentBaseUrl}/api/v1/challenges/wallet/transactions
 
 7. PERMANENT OWNER-ISOLATED NOTIFICATIONS (WITH ADMIN DP) & SUPPORT TICKETS:
-- Push every Masti Video notification immediately so it saves permanently per owner until deleted:
+- Push every Masti Video notification immediately (with Bearer user token or x-api-key) so it saves permanently per owner until deleted:
   POST ${currentBaseUrl}/api/v1/social/notifications/create (or /api/videos/social/notifications) { userId, userEmail, type, title, message, actorId, actorName, actorAvatar }
-- Fetch Owner Inbox (strictly isolated to the signed-in owner):
+- Fetch Owner Inbox directly from MastiBase (NEVER wipe or overwrite non-admin notifications locally on sync/refresh):
   GET ${currentBaseUrl}/api/v1/social/notifications/:userId (or GET ${currentBaseUrl}/api/videos/social/notifications)
-  -> Always render notif.actorAvatar on notification cards (admin/system notices automatically carry Admin's saved DP!).
+  -> Both user-to-user engagement alerts (like/comment/follow/share/save/chat) AND Admin alerts stay permanently in the user's inbox; render notif.actorAvatar on notification cards.
 - Mark Read & Permanent Delete: POST /api/v1/social/notifications/read/:id | POST /api/v1/social/notifications/read-all/:userId | DELETE /api/v1/social/notifications/:userId/:notifId | DELETE /api/videos/social/notifications/:id
 - Support Tickets: POST ${currentBaseUrl}/api/v1/social/support { userId, subject, message } | GET ${currentBaseUrl}/api/v1/social/support/:userId
 
