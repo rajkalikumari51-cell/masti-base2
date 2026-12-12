@@ -1153,18 +1153,23 @@ export const api = {
   },
 
   updateAdMobConfig: async (config: Partial<any>) => {
-    const freq = Math.max(1, Math.floor(Number(config?.adFrequency ?? config?.reelsAdFrequency ?? 4) || 4));
+    const { updatedAt: _ignoredUpdatedAt, ...cleanConfig } = config || {};
+    const hasFreq =
+      cleanConfig?.adFrequency !== undefined || cleanConfig?.reelsAdFrequency !== undefined;
+    const freq = hasFreq
+      ? Math.max(1, Math.floor(Number(cleanConfig?.adFrequency ?? cleanConfig?.reelsAdFrequency ?? 4) || 4))
+      : undefined;
+    const payload = {
+      ...cleanConfig,
+      ...(freq !== undefined ? { adFrequency: freq, reelsAdFrequency: freq } : {}),
+    };
     const res = await apiFetch('/api/videos/admob', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...getAuthHeaders()
       },
-      body: JSON.stringify({
-        ...config,
-        adFrequency: freq,
-        reelsAdFrequency: freq,
-      })
+      body: JSON.stringify(payload)
     });
     return parseSafeJson(res);
   },
