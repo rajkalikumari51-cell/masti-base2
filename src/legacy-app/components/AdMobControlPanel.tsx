@@ -14,6 +14,17 @@ import {
 import { CustomAdMobUnit } from '../types.js';
 
 const PRESET_AD_FREQUENCIES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
+const GOOGLE_TEST_PUBLISHER = 'ca-app-pub-3940256099942544';
+const APP_ID_PATTERN = /^ca-app-pub-\d{16}~\d{10}$/;
+const UNIT_ID_PATTERN = /^ca-app-pub-\d{16}\/\d{10}$/;
+
+const SLOT_BY_TYPE: Record<CustomAdMobUnit['adType'], string> = {
+  banner: 'bannerAdUnitId',
+  interstitial: 'interstitialAdUnitId',
+  rewarded: 'rewardedAdUnitId',
+  native: 'nativeAdUnitId',
+  app_open: 'appOpenAdUnitId',
+};
 
 interface AdMobControlPanelProps {
   standalone?: boolean;
@@ -82,30 +93,70 @@ export const AdMobControlPanel: React.FC<AdMobControlPanelProps> = ({
     }
   }, [isAuthenticated, isAdmin, refreshTrigger, loadAdmobConfig]);
 
+  const buildSanitizedPayload = (
+    payload: any,
+    clearedTypes: Set<CustomAdMobUnit['adType']> = new Set()
+  ) => {
+    const freq = Math.max(1, Math.min(100, Math.floor(Number(payload?.adFrequency ?? payload?.reelsAdFrequency ?? 4) || 4)));
+    const units: CustomAdMobUnit[] = Array.isArray(payload?.customAdUnits)
+      ? payload.customAdUnits.map((u: any) => ({
+          id: String(u?.id || `unit_${Date.now()}`).trim(),
+          name: String(u?.name || 'Ad Unit').trim(),
+          adType: u?.adType,
+          unitId: String(u?.unitId || '').trim(),
+          enabled: u?.enabled !== false,
+        }))
+      : [];
+
+    const resolveSlotUnit = (t: CustomAdMobUnit['adType'], currentSlotVal: unknown): string => {
+      const matching = units.filter((u) => u.adType === t);
+      if (matching.length > 0) {
+        return matching.find((u) => u.enabled)?.unitId || '';
+      }
+      if (clearedTypes.has(t)) {
+        return '';
+      }
+      return typeof currentSlotVal === 'string' ? currentSlotVal.trim() : '';
+    };
+
+    return {
+      isAdMobEnabled: Boolean(payload?.isAdMobEnabled),
+      isMonetizationEnabled: Boolean(payload?.isMonetizationEnabled),
+      testMode: Boolean(payload?.testMode),
+      appId: typeof payload?.appId === 'string' ? payload.appId.trim() : '',
+      bannerAdUnitId: resolveSlotUnit('banner', payload?.bannerAdUnitId),
+      interstitialAdUnitId: resolveSlotUnit('interstitial', payload?.interstitialAdUnitId),
+      rewardedAdUnitId: resolveSlotUnit('rewarded', payload?.rewardedAdUnitId),
+      nativeAdUnitId: resolveSlotUnit('native', payload?.nativeAdUnitId),
+      appOpenAdUnitId: resolveSlotUnit('app_open', payload?.appOpenAdUnitId),
+      customAdUnits: units,
+      adFrequency: freq,
+      reelsAdFrequency: freq,
+    };
+  };
+
   const saveAdmobConfigPayload = async (
     payload: any,
     title = 'AdMob & Monetization Saved',
-    message = 'AdMob units aur ad frequency save ho gayi hai!'
+    message = 'AdMob units aur ad frequency save ho gayi hai!',
+    clearedTypes: Set<CustomAdMobUnit['adType']> = new Set()
   ) => {
+    const trimmedAppId = typeof payload?.appId === 'string' ? payload.appId.trim() : '';
+    if (trimmedAppId && !APP_ID_PATTERN.test(trimmedAppId)) {
+      showToast(
+        'error',
+        'Invalid Google AdMob App ID',
+        'App ID format hona chahiye: ca-app-pub-16digits~10digits'
+      );
+      return false;
+    }
+
     setSavingAdmob(true);
     try {
-      const freq = Math.max(1, Math.min(100, Math.floor(Number(payload?.adFrequency ?? payload?.reelsAdFrequency ?? 4) || 4)));
-      const units: CustomAdMobUnit[] = Array.isArray(payload?.customAdUnits) ? payload.customAdUnits : [];
-      const firstEnabled = (t: CustomAdMobUnit['adType']) =>
-        units.find((u) => u.adType === t && u.enabled)?.unitId || '';
-      const res = await api.updateAdMobConfig({
-        ...payload,
-        bannerAdUnitId: firstEnabled('banner'),
-        interstitialAdUnitId: firstEnabled('interstitial'),
-        rewardedAdUnitId: firstEnabled('rewarded'),
-        nativeAdUnitId: firstEnabled('native'),
-        appOpenAdUnitId: firstEnabled('app_open'),
-        customAdUnits: units,
-        adFrequency: freq,
-        reelsAdFrequency: freq,
-      });
+      const cleanPayload = buildSanitizedPayload(payload, clearedTypes);
+      const res = await api.updateAdMobConfig(cleanPayload);
       if (res.success) {
-        const saved = normalizeLoadedAdmob(res.data || { ...payload, adFrequency: freq, reelsAdFrequency: freq });
+        const saved = normalizeLoadedAdmob(res.data || cleanPayload);
         setAdmobConfig(saved);
         setUseCustomFrequency(!PRESET_AD_FREQUENCIES.includes(saved.adFrequency));
         setHasUnsavedAdmob(false);
@@ -135,6 +186,14 @@ export const AdMobControlPanel: React.FC<AdMobControlPanelProps> = ({
       showToast('error', 'Ad Unit ID Required', 'Please enter a valid AdMob Unit ID (ca-app-pub-...)');
       return;
     }
+    if (!UNIT_ID_PATTERN.test(trimmedId)) {
+      showToast(
+        'error',
+        'Invalid Ad Unit ID Format',
+        'Unit ID format hona chahiye: ca-app-pub-16digits/10digits'
+      );
+      return;
+    }
     const existingUnits: CustomAdMobUnit[] = Array.isArray(admobConfig.customAdUnits) ? admobConfig.customAdUnits : [];
     const unitToAdd: CustomAdMobUnit = {
       id: `unit_${Date.now()}`,
@@ -143,8 +202,11 @@ export const AdMobControlPanel: React.FC<AdMobControlPanelProps> = ({
       unitId: trimmedId,
       enabled: true,
     };
+    const isLiveUnit = !trimmedId.startsWith(`${GOOGLE_TEST_PUBLISHER}/`);
     const nextConfig = {
       ...admobConfig,
+      isAdMobEnabled: true,
+      testMode: isLiveUnit ? false : admobConfig.testMode,
       customAdUnits: [...existingUnits, unitToAdd],
     };
     setAdmobConfig(nextConfig);
@@ -161,12 +223,21 @@ export const AdMobControlPanel: React.FC<AdMobControlPanelProps> = ({
 
   const handleRemoveCustomUnit = async (unitId: string) => {
     const existingUnits: CustomAdMobUnit[] = Array.isArray(admobConfig.customAdUnits) ? admobConfig.customAdUnits : [];
+    const removed = existingUnits.find((u) => u.id === unitId);
+    const remaining = existingUnits.filter((u) => u.id !== unitId);
+    const clearedTypes = new Set<CustomAdMobUnit['adType']>();
+    if (removed && !remaining.some((u) => u.adType === removed.adType)) {
+      clearedTypes.add(removed.adType);
+    }
     const nextConfig = {
       ...admobConfig,
-      customAdUnits: existingUnits.filter((u) => u.id !== unitId),
+      customAdUnits: remaining,
+      ...(removed && clearedTypes.has(removed.adType)
+        ? { [SLOT_BY_TYPE[removed.adType]]: '' }
+        : {}),
     };
     setAdmobConfig(nextConfig);
-    await saveAdmobConfigPayload(nextConfig, 'AdMob Unit Removed', 'Updated AdMob units saved.');
+    await saveAdmobConfigPayload(nextConfig, 'AdMob Unit Removed', 'Updated AdMob units saved.', clearedTypes);
   };
 
   const handleToggleCustomUnit = async (unitId: string) => {

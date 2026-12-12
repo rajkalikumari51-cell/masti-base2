@@ -198,10 +198,9 @@ export const MonetizeToolHub: React.FC<MonetizeToolHubProps> = ({ onOpenAuth }) 
     setTogglingGlobal(true);
     try {
       const nextVal = !admobConfig?.isMonetizationEnabled;
-      const nextPayload = { ...admobConfig, isMonetizationEnabled: nextVal };
-      const res = await api.updateAdMobConfig(nextPayload);
+      const res = await api.updateAdMobConfig({ isMonetizationEnabled: nextVal });
       if (res?.success) {
-        setAdmobConfig(res.data || nextPayload);
+        setAdmobConfig(res.data || { ...admobConfig, isMonetizationEnabled: nextVal });
         showToast(
           'success',
           `Global Monetization ${nextVal ? 'ON' : 'OFF'}`,
