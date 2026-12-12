@@ -224,6 +224,7 @@ router.get('/admob', (_req: Request, res: Response) => {
     return res.status(200).json({
       success: true,
       data: admob,
+      ...admob,
       reelsAdFrequency: admob.adFrequency || 4
     });
   } catch (err: any) {
@@ -239,6 +240,7 @@ router.post('/admob', authenticate, requireAdmin, (req: AuthenticatedRequest, re
       success: true,
       message: 'Google AdMob settings updated successfully! Changes will reflect live in Masti Video App.',
       data: updated,
+      ...updated,
       reelsAdFrequency: updated.adFrequency || 4
     });
   } catch (err: any) {

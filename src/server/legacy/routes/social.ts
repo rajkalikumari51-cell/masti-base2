@@ -1386,7 +1386,9 @@ router.get(['/monetization/config', '/monetization/stats/config'], (_req: Reques
         isEnabled: admob.isMonetizationEnabled !== undefined ? Boolean(admob.isMonetizationEnabled) : true,
         ads: {
           globalAdsEnabled: Boolean(admob.isAdMobEnabled),
+          isAdMobEnabled: Boolean(admob.isAdMobEnabled),
           testAdsEnabled: Boolean(admob.testMode),
+          testMode: Boolean(admob.testMode),
           appId: admob.appId,
           bannerAdUnitId: admob.bannerAdUnitId,
           interstitialAdUnitId: admob.interstitialAdUnitId,
@@ -1396,6 +1398,24 @@ router.get(['/monetization/config', '/monetization/stats/config'], (_req: Reques
           customAdUnits: admob.customAdUnits || [],
           adFrequency: admob.adFrequency || 4,
           reelsAdFrequency: admob.adFrequency || 4
+        },
+        features: {
+          isAdMobEnabled: Boolean(admob.isAdMobEnabled),
+          isMonetizationEnabled: admob.isMonetizationEnabled !== undefined ? Boolean(admob.isMonetizationEnabled) : true,
+          isVideoCallingEnabled: Boolean(admob.isVideoCallingEnabled ?? true),
+          isAudioCallingEnabled: Boolean(admob.isAudioCallingEnabled ?? true),
+          isUploadAllowed: Boolean(admob.isUploadAllowed ?? true),
+          isLiveStreamingEnabled: Boolean(admob.isLiveStreamingEnabled),
+          isVirtualGiftingEnabled: Boolean(admob.isVirtualGiftingEnabled),
+          isCoinStoreEnabled: Boolean(admob.isCoinStoreEnabled),
+          isBadgesEnabled: Boolean(admob.isBadgesEnabled),
+          isSubscriptionsEnabled: Boolean(admob.isSubscriptionsEnabled),
+          isStarsEnabled: Boolean(admob.isStarsEnabled),
+          isPremiumGoldEnabled: Boolean(admob.isPremiumGoldEnabled),
+          isVerificationEnabled: Boolean(admob.isVerificationEnabled ?? true),
+          isReferralEnabled: Boolean(admob.isReferralEnabled),
+          isMaintenanceMode: Boolean(admob.isMaintenanceMode),
+          forceUpdate: Boolean(admob.forceUpdate),
         }
       }
     });
