@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import app from "./app";
 import { db } from "./db";
-import { isCloudAuthToken, resolveUserFromAuth, verifyInternalAuthToken, verifySignedUploadToken } from "./middleware/auth";
+import { isCloudAuthToken, PreVerifiedAuthContext, resolveUserFromAuth, verifyInternalAuthToken, verifySignedUploadToken } from "./middleware/auth";
 import { createRes } from "./shims/express";
 import {
   getSafeServeMimeType,
@@ -41,7 +41,23 @@ const LOCAL_UPLOADS_DIR = "/tmp/mastibase-uploads";
 const LOCAL_CHUNKS_DIR = "/tmp/mastibase-chunks";
 const LOCAL_STATE_FILE = "/tmp/mastibase_state.json";
 let localHydrated = false;
+let supabaseHydrated = false;
+let lastKnownAppStateUpdatedAt: string | null = null;
 let writeTail: Promise<void> = Promise.resolve();
+
+function isTestRuntimeEnv(): boolean {
+  return process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test";
+}
+
+function computeNextUpdatedAt(): string {
+  const nowIso = new Date().toISOString();
+  if (!lastKnownAppStateUpdatedAt || nowIso > lastKnownAppStateUpdatedAt) {
+    return nowIso;
+  }
+  const prevMs = Date.parse(lastKnownAppStateUpdatedAt);
+  const nextMs = Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now() + 1;
+  return new Date(nextMs).toISOString();
+}
 
 function runWithWriteLock<T>(fn: () => Promise<T>): Promise<T> {
   const next = writeTail.then(fn, fn);
@@ -50,12 +66,12 @@ function runWithWriteLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function hasSupabaseAdminEnv(): boolean {
-  if (process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test") return false;
+  if (isTestRuntimeEnv()) return false;
   return Boolean(process.env["SUPABASE_URL"] && process.env["SUPABASE_SERVICE_ROLE_KEY"]);
 }
 
 function persistLocalStateFile() {
-  if (process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test") return;
+  if (isTestRuntimeEnv()) return;
   try {
     const tmpFile = `${LOCAL_STATE_FILE}.tmp.${Date.now()}`;
     fs.writeFileSync(tmpFile, JSON.stringify(db.__snapshot()));
@@ -164,12 +180,61 @@ function isPublicLegacyRequest(method: string, pathname: string): boolean {
   return false;
 }
 
+// Short-lived per-instance verification caches to eliminate duplicate Supabase/Firebase
+// verification round-trips across rapid consecutive social actions (disabled in tests).
+const AUTH_VERIFY_CACHE_TTL_MS = 12_000;
+const AUTH_VERIFY_CACHE_MAX = 500;
+const ROLE_MAP_CACHE_TTL_MS = 15_000;
+
+const apiKeyValidityCache = new Map<string, number>();
+const cloudAuthCache = new Map<string, { authUser: any; expires: number }>();
+const firebaseTokenCache = new Map<string, { payload: any; expires: number }>();
+let cachedRoleMapEntry: { value: Record<string, string>; expires: number } | null = null;
+
+function readExpiringEntry<T>(cache: Map<string, { expires: number } & T>, key: string): T | null {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (hit.expires <= Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function writeBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= AUTH_VERIFY_CACHE_MAX) cache.clear();
+  cache.set(key, value);
+}
+
+function clearAuthAndRoleCaches(clearRoles = true): void {
+  apiKeyValidityCache.clear();
+  cloudAuthCache.clear();
+  firebaseTokenCache.clear();
+  if (clearRoles) cachedRoleMapEntry = null;
+}
+
+function extractCachedBearerAuth(request: Request): PreVerifiedAuthContext {
+  if (isTestRuntimeEnv()) return {};
+  const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || "";
+  if (!bearer || bearer.startsWith("mb_")) return {};
+  const cloudHit = readExpiringEntry(cloudAuthCache, bearer);
+  if (cloudHit) {
+    return { cloudAuth: { token: bearer, authUser: cloudHit.authUser } };
+  }
+  const fbHit = readExpiringEntry(firebaseTokenCache, bearer);
+  if (fbHit) {
+    return { firebase: { token: bearer, payload: fbHit.payload } };
+  }
+  return {};
+}
+
 async function hasValidRequestCredential(
   request: Request,
   url: URL,
   supabaseAdmin: any,
   useSupabase: boolean
-): Promise<boolean> {
+): Promise<{ ok: boolean; preVerifiedAuth: PreVerifiedAuthContext }> {
+  const preVerifiedAuth: PreVerifiedAuthContext = {};
   const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || "";
   const apiKeyCandidates = new Set<string>();
   const headerKey = request.headers.get("x-api-key")?.trim();
@@ -180,40 +245,84 @@ async function hasValidRequestCredential(
   if (snakeQueryKey) apiKeyCandidates.add(snakeQueryKey);
   if (bearer.startsWith("mb_")) apiKeyCandidates.add(bearer);
 
+  const allowCrossRequestCache = !isTestRuntimeEnv();
   const configuredMasterKey = process.env["ADMIN_API_KEY"]?.trim() || "";
   for (const candidate of apiKeyCandidates) {
     // The owner-configured connection key passes the gate; the route layer still checks revocation.
-    if (configuredMasterKey.length >= 16 && candidate === configuredMasterKey) return true;
+    if (configuredMasterKey.length >= 16 && candidate === configuredMasterKey) {
+      return { ok: true, preVerifiedAuth };
+    }
     if (useSupabase && supabaseAdmin) {
+      if (allowCrossRequestCache) {
+        const cachedUntil = apiKeyValidityCache.get(candidate);
+        if (cachedUntil && cachedUntil > Date.now()) {
+          return { ok: true, preVerifiedAuth };
+        }
+        apiKeyValidityCache.delete(candidate);
+      }
       try {
         const { data, error } = await supabaseAdmin.rpc("verify_legacy_api_key", { candidate });
-        if (!error && data === true) return true;
+        if (!error && data === true) {
+          if (allowCrossRequestCache) {
+            writeBoundedCache(apiKeyValidityCache, candidate, Date.now() + AUTH_VERIFY_CACHE_TTL_MS);
+          }
+          return { ok: true, preVerifiedAuth };
+        }
       } catch {
         // Do not hydrate the full account snapshot if the key check is unavailable.
       }
     } else if (db.findUserByApiKey(candidate)) {
-      return true;
+      return { ok: true, preVerifiedAuth };
     }
   }
 
   if (bearer && isCloudAuthToken(bearer) && useSupabase && supabaseAdmin) {
+    if (allowCrossRequestCache) {
+      const cached = readExpiringEntry(cloudAuthCache, bearer);
+      if (cached) {
+        preVerifiedAuth.cloudAuth = { token: bearer, authUser: cached.authUser };
+        return { ok: true, preVerifiedAuth };
+      }
+    }
     try {
       const { data, error } = await supabaseAdmin.auth.getUser(bearer);
       if (!error && data.user?.email && (data.user.email_confirmed_at || data.user.confirmed_at)) {
-        return true;
+        if (allowCrossRequestCache) {
+          writeBoundedCache(cloudAuthCache, bearer, {
+            authUser: data.user,
+            expires: Date.now() + AUTH_VERIFY_CACHE_TTL_MS,
+          });
+        }
+        preVerifiedAuth.cloudAuth = { token: bearer, authUser: data.user };
+        return { ok: true, preVerifiedAuth };
       }
     } catch {
       // Do not accept an unverified or invalid hosted-auth token.
     }
   }
 
-  if (!bearer || bearer.startsWith("mb_")) return false;
-  if (verifyInternalAuthToken(bearer)) return true;
+  if (!bearer || bearer.startsWith("mb_")) return { ok: false, preVerifiedAuth };
+  if (verifyInternalAuthToken(bearer)) return { ok: true, preVerifiedAuth };
+  if (allowCrossRequestCache) {
+    const cachedFb = readExpiringEntry(firebaseTokenCache, bearer);
+    if (cachedFb) {
+      preVerifiedAuth.firebase = { token: bearer, payload: cachedFb.payload };
+      return { ok: true, preVerifiedAuth };
+    }
+  }
   try {
-    await verifyFirebaseIdToken(bearer);
-    return true;
+    const payload = await verifyFirebaseIdToken(bearer);
+    if (allowCrossRequestCache) {
+      const tokenExpMs = typeof payload?.exp === "number" ? payload.exp * 1000 - 1000 : Number.POSITIVE_INFINITY;
+      const expires = Math.min(Date.now() + AUTH_VERIFY_CACHE_TTL_MS, tokenExpMs);
+      if (expires > Date.now()) {
+        writeBoundedCache(firebaseTokenCache, bearer, { payload, expires });
+      }
+    }
+    preVerifiedAuth.firebase = { token: bearer, payload };
+    return { ok: true, preVerifiedAuth };
   } catch {
-    return false;
+    return { ok: false, preVerifiedAuth };
   }
 }
 
@@ -315,20 +424,24 @@ export async function handleLegacy(request: Request): Promise<Response> {
   }
 
   const isApiRequest = apiPath === "/api" || apiPath.startsWith("/api/");
+  let preVerifiedAuth: PreVerifiedAuthContext = {};
   if (isApiRequest && !isPublicLegacyRequest(request.method, url.pathname)) {
-    const hasValidCredential = await hasValidRequestCredential(request, url, supabaseAdmin, useSupabase);
-    if (!hasValidCredential) {
+    const credentialCheck = await hasValidRequestCredential(request, url, supabaseAdmin, useSupabase);
+    if (!credentialCheck.ok) {
       return Response.json(
         { success: false, error: "Authentication required." },
         { status: 401, headers: { ...CORS, "Cache-Control": "no-store" } }
       );
     }
+    preVerifiedAuth = credentialCheck.preVerifiedAuth;
+  } else if (isApiRequest) {
+    preVerifiedAuth = extractCachedBearerAuth(request);
   }
 
   const hydrateLocalStateOnce = () => {
     if (!localHydrated) {
       localHydrated = true;
-      if (process.env["VITEST"] !== "true" && process.env["NODE_ENV"] !== "test" && fs.existsSync(LOCAL_STATE_FILE)) {
+      if (!isTestRuntimeEnv() && fs.existsSync(LOCAL_STATE_FILE)) {
         try {
           const parsed = JSON.parse(fs.readFileSync(LOCAL_STATE_FILE, "utf-8"));
           db.__hydrate(parsed);
@@ -340,65 +453,119 @@ export async function handleLegacy(request: Request): Promise<Response> {
     db.__dirty = false;
   };
 
-  const loadDbState = async (): Promise<boolean> => {
+  const loadDbState = async (): Promise<{ allowSupabaseWrite: boolean; rehydrated: boolean }> => {
     let allowSupabaseWrite = true;
+    let rehydrated = false;
     if (useSupabase && supabaseAdmin) {
       try {
-        const { data: row, error: loadError } = await supabaseAdmin
-          .from("app_state")
-          .select("data")
-          .eq("id", 1)
-          .maybeSingle();
+        if (db.__dirty) {
+          // Force clean reload if a previous request left dirty uncommitted in-memory state
+          supabaseHydrated = false;
+          lastKnownAppStateUpdatedAt = null;
+        }
+        const canCheckVersion = !isTestRuntimeEnv() && supabaseHydrated && Boolean(lastKnownAppStateUpdatedAt);
+        let skipDataDownload = false;
+        let knownVersionFromMeta: string | null = null;
 
-        if (loadError) {
-          allowSupabaseWrite = false;
-          console.warn("[MastiBase] Supabase app_state unavailable, falling back to local state:", loadError.message);
-          hydrateLocalStateOnce();
-        } else {
-          db.__dirty = false;
-          if (row?.data) {
-            db.__hydrate(row.data);
+        if (canCheckVersion) {
+          const { data: metaRow, error: metaError } = await supabaseAdmin
+            .from("app_state")
+            .select("updated_at")
+            .eq("id", 1)
+            .maybeSingle();
+          if (metaError) {
+            allowSupabaseWrite = false;
+            supabaseHydrated = false;
+            lastKnownAppStateUpdatedAt = null;
+            console.warn("[MastiBase] Supabase app_state unavailable, falling back to local state:", metaError.message);
+            hydrateLocalStateOnce();
+            return { allowSupabaseWrite, rehydrated: true };
+          }
+          knownVersionFromMeta = metaRow?.updated_at ?? null;
+          if (knownVersionFromMeta && knownVersionFromMeta === lastKnownAppStateUpdatedAt) {
+            db.__dirty = false;
+            skipDataDownload = true;
+          }
+        }
+
+        if (!skipDataDownload) {
+          const { data: row, error: loadError } = await supabaseAdmin
+            .from("app_state")
+            .select("data, updated_at")
+            .eq("id", 1)
+            .maybeSingle();
+
+          if (loadError) {
+            allowSupabaseWrite = false;
+            supabaseHydrated = false;
+            lastKnownAppStateUpdatedAt = null;
+            console.warn("[MastiBase] Supabase app_state unavailable, falling back to local state:", loadError.message);
+            hydrateLocalStateOnce();
+            rehydrated = true;
+          } else {
+            db.__dirty = false;
+            if (row?.data) {
+              db.__hydrate(row.data);
+            }
+            const nextVersion = row?.updated_at ?? knownVersionFromMeta ?? null;
+            if (lastKnownAppStateUpdatedAt && nextVersion !== lastKnownAppStateUpdatedAt) {
+              clearAuthAndRoleCaches(true);
+            }
+            supabaseHydrated = true;
+            lastKnownAppStateUpdatedAt = nextVersion;
+            rehydrated = true;
           }
         }
       } catch (err: any) {
         allowSupabaseWrite = false;
+        supabaseHydrated = false;
+        lastKnownAppStateUpdatedAt = null;
         console.warn("[MastiBase] Supabase app_state request failed, falling back to local state:", err?.message || err);
         hydrateLocalStateOnce();
+        rehydrated = true;
       }
     } else {
       hydrateLocalStateOnce();
     }
-    return allowSupabaseWrite;
+    return { allowSupabaseWrite, rehydrated };
   };
 
-  const fetchAuthRoleMap = async (): Promise<Record<string, string> | null> => {
-    if (!useSupabase || !supabaseAdmin) return null;
+  const fetchAuthRoleMap = async (): Promise<{ roleMap: Record<string, string> | null; refreshed: boolean }> => {
+    if (!useSupabase || !supabaseAdmin) return { roleMap: null, refreshed: false };
+    if (!isTestRuntimeEnv() && cachedRoleMapEntry && cachedRoleMapEntry.expires > Date.now()) {
+      return { roleMap: cachedRoleMapEntry.value, refreshed: false };
+    }
     try {
       const { data: roleRows, error } = await supabaseAdmin
         .from("user_roles")
         .select("user_id, role");
       if (error) {
         console.error("[MastiBase] Failed to load account roles:", error.message);
-        return {};
+        return { roleMap: {}, refreshed: true };
       }
       const roleByAuthUserId: Record<string, string> = {};
       for (const row of roleRows ?? []) {
         if (row.user_id && row.role) roleByAuthUserId[row.user_id] = row.role;
       }
-      return roleByAuthUserId;
+      if (!isTestRuntimeEnv()) {
+        cachedRoleMapEntry = { value: roleByAuthUserId, expires: Date.now() + ROLE_MAP_CACHE_TTL_MS };
+      }
+      return { roleMap: roleByAuthUserId, refreshed: true };
     } catch (error) {
       console.error("[MastiBase] Failed to load account roles:", error);
-      return {};
+      return { roleMap: {}, refreshed: true };
     }
   };
 
   // Roles are fetched alongside the snapshot and applied after it is hydrated.
-  const loadDbStateWithRoles = async (): Promise<boolean> => {
+  const loadDbStateWithRoles = async (): Promise<{ allowSupabaseWrite: boolean; roleMap: Record<string, string> | null }> => {
     const pendingRoles = fetchAuthRoleMap();
-    const allowSupabaseWrite = await loadDbState();
-    const roleMap = await pendingRoles;
-    if (roleMap) db.__applyAuthRoles(roleMap);
-    return allowSupabaseWrite;
+    const { allowSupabaseWrite, rehydrated } = await loadDbState();
+    const { roleMap, refreshed } = await pendingRoles;
+    if (roleMap && (rehydrated || refreshed)) {
+      db.__applyAuthRoles(roleMap);
+    }
+    return { allowSupabaseWrite, roleMap };
   };
 
   // Media files: serve from Supabase storage if configured, otherwise local /tmp/mastibase-uploads with full HTTP 206 Byte-Range streaming.
@@ -454,7 +621,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
         if (tokenOrKey) {
           // Account and role checks need the full snapshot; only this rare path loads it.
           if (stateLoaded) {
-            const roleMap = await fetchAuthRoleMap();
+            const { roleMap } = await fetchAuthRoleMap();
             if (roleMap) db.__applyAuthRoles(roleMap);
           } else {
             await loadDbStateWithRoles();
@@ -478,6 +645,56 @@ export async function handleLegacy(request: Request): Promise<Response> {
     // Public media may be reused by the player (loops, seeks, pre-buffered next video);
     // private media is never stored by the browser.
     const cacheControl = isPrivate ? "private, no-store" : "public, max-age=3600";
+
+    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, safeKey);
+    if (localPath && fs.existsSync(localPath)) {
+      const stat = fs.statSync(localPath);
+      const totalSize = stat.size;
+      const rangeHeader = request.headers.get("range");
+      const parsed = parseByteRange(rangeHeader, totalSize);
+      const commonHeaders: Record<string, string> = {
+        ...CORS,
+        ...UPLOAD_SECURITY_HEADERS,
+        "Content-Type": mimeType,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": cacheControl,
+      };
+
+      if (parsed.status === 416) {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            ...commonHeaders,
+            "Content-Range": `bytes */${totalSize}`,
+          },
+        });
+      }
+
+      const chunkLen = totalSize === 0 ? 0 : (parsed.end - parsed.start + 1);
+      if (request.method === "HEAD") {
+        return new Response(null, {
+          status: parsed.status,
+          headers: {
+            ...commonHeaders,
+            "Content-Length": String(chunkLen),
+            ...(parsed.status === 206 ? { "Content-Range": `bytes ${parsed.start}-${parsed.end}/${totalSize}` } : {}),
+          },
+        });
+      }
+
+      const bodyStream = totalSize === 0
+        ? new Uint8Array(0)
+        : (Readable.toWeb(fs.createReadStream(localPath, { start: parsed.start, end: parsed.end })) as ReadableStream);
+
+      return new Response(bodyStream, {
+        status: parsed.status,
+        headers: {
+          ...commonHeaders,
+          "Content-Length": String(chunkLen),
+          ...(parsed.status === 206 ? { "Content-Range": `bytes ${parsed.start}-${parsed.end}/${totalSize}` } : {}),
+        },
+      });
+    }
 
     if (useSupabase && bucket) {
       // Fetch the stored object directly with the server credential: one storage
@@ -509,65 +726,20 @@ export async function handleLegacy(request: Request): Promise<Response> {
           }
         }
       } catch {
-        // Fall back to local disk if Supabase storage is unreachable (e.g. HTTP 530)
+        // Fall through to 404 if Supabase storage is unreachable
       }
     }
 
-    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, safeKey);
-    if (!localPath || !fs.existsSync(localPath)) {
-      return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
-    }
-    const stat = fs.statSync(localPath);
-    const totalSize = stat.size;
-    const rangeHeader = request.headers.get("range");
-    const parsed = parseByteRange(rangeHeader, totalSize);
-    const commonHeaders: Record<string, string> = {
-      ...CORS,
-      ...UPLOAD_SECURITY_HEADERS,
-      "Content-Type": mimeType,
-      "Accept-Ranges": "bytes",
-      "Cache-Control": cacheControl,
-    };
-
-    if (parsed.status === 416) {
-      return new Response(null, {
-        status: 416,
-        headers: {
-          ...commonHeaders,
-          "Content-Range": `bytes */${totalSize}`,
-        },
-      });
-    }
-
-    const chunkLen = totalSize === 0 ? 0 : (parsed.end - parsed.start + 1);
-    if (request.method === "HEAD") {
-      return new Response(null, {
-        status: parsed.status,
-        headers: {
-          ...commonHeaders,
-          "Content-Length": String(chunkLen),
-          ...(parsed.status === 206 ? { "Content-Range": `bytes ${parsed.start}-${parsed.end}/${totalSize}` } : {}),
-        },
-      });
-    }
-
-    const bodyStream = totalSize === 0
-      ? new Uint8Array(0)
-      : (Readable.toWeb(fs.createReadStream(localPath, { start: parsed.start, end: parsed.end })) as ReadableStream);
-
-    return new Response(bodyStream, {
-      status: parsed.status,
-      headers: {
-        ...commonHeaders,
-        "Content-Length": String(chunkLen),
-        ...(parsed.status === 206 ? { "Content-Range": `bytes ${parsed.start}-${parsed.end}/${totalSize}` } : {}),
-      },
-    });
+    return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
   }
 
   const readUploadBuffer = async (name: string): Promise<Uint8Array> => {
     const key = normalizeStorageKey(name);
     if (!key) throw new Error("Invalid media storage key");
+    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+    if (localPath && fs.existsSync(localPath)) {
+      return new Uint8Array(fs.readFileSync(localPath));
+    }
     if (useSupabase && bucket) {
       try {
         const { data, error } = await bucket.download(key);
@@ -575,14 +747,10 @@ export async function handleLegacy(request: Request): Promise<Response> {
           return new Uint8Array(await data.arrayBuffer());
         }
       } catch {
-        // Fall back to local disk if Supabase storage is unreachable
+        // Ignore and throw not found below
       }
     }
-    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
-    if (!localPath || !fs.existsSync(localPath)) {
-      throw new Error(`Media file not found: ${key}`);
-    }
-    return new Uint8Array(fs.readFileSync(localPath));
+    throw new Error(`Media file not found: ${key}`);
   };
 
   const writeUploadBufferLocally = (key: string, value: Uint8Array | Buffer | string) => {
@@ -613,7 +781,13 @@ export async function handleLegacy(request: Request): Promise<Response> {
       try {
         const body = typeof value === "string" ? value : new Blob([new Uint8Array(value)], { type });
         const { error } = await bucket.upload(key, body, { contentType: type, upsert: true });
-        if (!error) return;
+        if (!error) {
+          const staleLocal = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+          if (staleLocal && fs.existsSync(staleLocal)) {
+            try { fs.unlinkSync(staleLocal); } catch {}
+          }
+          return;
+        }
         console.warn("[MastiBase] Supabase asset upload failed, using local fallback:", error.message);
       } catch (err: any) {
         console.warn("[MastiBase] Supabase asset upload threw, using local fallback:", err?.message || err);
@@ -640,7 +814,13 @@ export async function handleLegacy(request: Request): Promise<Response> {
       try {
         const bytes = new Uint8Array(fs.readFileSync(sourceFilePath));
         const { error } = await bucket.upload(key, new Blob([bytes], { type }), { contentType: type, upsert: true });
-        if (!error) return stat.size;
+        if (!error) {
+          const staleLocal = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+          if (staleLocal && fs.existsSync(staleLocal) && path.resolve(staleLocal) !== path.resolve(sourceFilePath)) {
+            try { fs.unlinkSync(staleLocal); } catch {}
+          }
+          return stat.size;
+        }
         console.warn("[MastiBase] Supabase file upload failed, using local fallback:", error.message);
       } catch (err: any) {
         console.warn("[MastiBase] Supabase file upload threw, using local fallback:", err?.message || err);
@@ -662,20 +842,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
     saveUploadFile,
     patchMediaRecord: async (mediaId: string, patch: Record<string, any>) => {
       return runWithWriteLock(async () => {
-        let allowSupabaseWrite = true;
-        if (useSupabase && supabaseAdmin) {
-          const { data: row, error: loadError } = await supabaseAdmin
-            .from("app_state")
-            .select("data")
-            .eq("id", 1)
-            .maybeSingle();
-          if (loadError) {
-            allowSupabaseWrite = false;
-            console.error("[MastiBase] Failed to refresh state during background quality save:", loadError.message);
-          } else if (row?.data) {
-            db.__hydrate(row.data);
-          }
-        }
+        const { allowSupabaseWrite } = await loadDbState();
 
         const current = db.getMediaById(mediaId);
         if (!current) return null;
@@ -696,10 +863,20 @@ export async function handleLegacy(request: Request): Promise<Response> {
           mediaAccessCache.clear();
           if (useSupabase && supabaseAdmin) {
             if (allowSupabaseWrite) {
-              const { error } = await supabaseAdmin
+              const nextUpdatedAt = computeNextUpdatedAt();
+              const { data: savedRow, error } = await supabaseAdmin
                 .from("app_state")
-                .upsert({ id: 1, data: db.__snapshot() as any, updated_at: new Date().toISOString() });
-              if (error) console.error("[MastiBase] Failed to save background quality state:", error.message);
+                .upsert({ id: 1, data: db.__snapshot() as any, updated_at: nextUpdatedAt })
+                .select("updated_at")
+                .maybeSingle();
+              if (error) {
+                lastKnownAppStateUpdatedAt = null;
+                supabaseHydrated = false;
+                console.error("[MastiBase] Failed to save background quality state:", error.message);
+              } else {
+                supabaseHydrated = true;
+                lastKnownAppStateUpdatedAt = savedRow?.updated_at || nextUpdatedAt;
+              }
             }
           } else {
             persistLocalStateFile();
@@ -749,8 +926,16 @@ export async function handleLegacy(request: Request): Promise<Response> {
   const isReadOnly = request.method === "GET" || request.method === "HEAD";
 
   const executeWithDb = async (): Promise<Response> => {
-    const allowSupabaseWrite = await loadDbStateWithRoles();
-    schedulePendingVideosSweep(storageBridge);
+    const { allowSupabaseWrite, roleMap } = await loadDbStateWithRoles();
+    if (!isTestRuntimeEnv()) {
+      setTimeout(() => {
+        try {
+          schedulePendingVideosSweep(storageBridge);
+        } catch {
+          // Background sweep must never disrupt request lifecycle
+        }
+      }, 50);
+    }
 
     const req: any = {
       method: request.method,
@@ -766,6 +951,10 @@ export async function handleLegacy(request: Request): Promise<Response> {
       hostname: url.hostname,
       ip: headers["cf-connecting-ip"] || headers["x-forwarded-for"] || "",
       _formData: formData,
+      _preVerifiedAuth: {
+        ...preVerifiedAuth,
+        roleMap,
+      },
       get(n: string) { return headers[n.toLowerCase()]; },
       header(n: string) { return headers[n.toLowerCase()]; },
       _saveUpload: async (name: string, file: File, type: string) => {
@@ -807,7 +996,13 @@ export async function handleLegacy(request: Request): Promise<Response> {
               contentType: normalizedMime,
               upsert: true,
             });
-            if (!error) return;
+            if (!error) {
+              const staleLocal = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+              if (staleLocal && fs.existsSync(staleLocal)) {
+                try { fs.unlinkSync(staleLocal); } catch {}
+              }
+              return;
+            }
             console.warn("[MastiBase] Supabase file upload failed, falling back to local storage:", error.message);
           } catch (err: any) {
             console.warn("[MastiBase] Supabase file upload threw, falling back to local storage:", err?.message || err);
@@ -959,7 +1154,13 @@ export async function handleLegacy(request: Request): Promise<Response> {
         };
       },
       _scheduleAutoQuality: (mediaId: string) => scheduleServerAutoQuality(mediaId, storageBridge),
-      _sweepPendingAutoQuality: () => schedulePendingVideosSweep(storageBridge),
+      _sweepPendingAutoQuality: () => {
+        if (!isTestRuntimeEnv()) {
+          setTimeout(() => {
+            try { schedulePendingVideosSweep(storageBridge); } catch {}
+          }, 25);
+        }
+      },
     };
     const res = createRes();
 
@@ -975,6 +1176,10 @@ export async function handleLegacy(request: Request): Promise<Response> {
       } else {
         res.status(404).json({ success: false, error: "Endpoint not found" });
       }
+    }
+
+    if (!isReadOnly && (apiPath.startsWith("/api/admin") || apiPath.startsWith("/api/keys") || apiPath.startsWith("/api/auth"))) {
+      clearAuthAndRoleCaches(apiPath.startsWith("/api/admin"));
     }
 
     if (db.__dirty) {
@@ -997,14 +1202,24 @@ export async function handleLegacy(request: Request): Promise<Response> {
       }
       if (useSupabase && supabaseAdmin && allowSupabaseWrite) {
         try {
-          const { error } = await supabaseAdmin
+          const nextUpdatedAt = computeNextUpdatedAt();
+          const { data: savedRow, error } = await supabaseAdmin
             .from("app_state")
-            .upsert({ id: 1, data: db.__snapshot() as any, updated_at: new Date().toISOString() });
+            .upsert({ id: 1, data: db.__snapshot() as any, updated_at: nextUpdatedAt })
+            .select("updated_at")
+            .maybeSingle();
           if (error) {
+            lastKnownAppStateUpdatedAt = null;
+            supabaseHydrated = false;
             console.warn("[MastiBase] Failed to save data to Supabase, persisting locally:", error.message);
             persistLocalStateFile();
+          } else {
+            supabaseHydrated = true;
+            lastKnownAppStateUpdatedAt = savedRow?.updated_at || nextUpdatedAt;
           }
         } catch (err: any) {
+          lastKnownAppStateUpdatedAt = null;
+          supabaseHydrated = false;
           console.warn("[MastiBase] Supabase save threw, persisting locally:", err?.message || err);
           persistLocalStateFile();
         }

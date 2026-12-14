@@ -169,9 +169,225 @@ class Database {
   private activeCallsList: Array<{ callId: string; callerId: string; receiverId: string; status: 'ringing' | 'connected' | 'ended'; callType: 'audio' | 'video'; createdAt: string }> = [];
   private pendingDeletedUploadKeys: Set<string> = new Set();
   private isLoaded = false;
+  private _userIndexCache: {
+    usersRef: User[];
+    usersLen: number;
+    apiKeysRef: ApiKey[];
+    apiKeysLen: number;
+    revokedLen: number;
+    byId: Map<string, User>;
+    byEmailLower: Map<string, User>;
+    byFirebaseUid: Map<string, User>;
+    byIdentifierLower: Map<string, User>;
+    strictOwnersByKeyLower: Map<string, Set<string>>;
+    primaryAdmin: User | undefined;
+    keyRecordByKey: Map<string, ApiKey>;
+    directUserByKey: Map<string, User>;
+    revokedKeys: Set<string>;
+  } | null = null;
+  private _mediaIndexCache: {
+    mediaRef: MediaFile[];
+    mediaLen: number;
+    byId: Map<string, MediaFile>;
+  } | null = null;
+  private _engagementCountsCache: {
+    likesRef: Like[];
+    likesLen: number;
+    commentsRef: Comment[];
+    commentsLen: number;
+    sharesRef: Share[];
+    sharesLen: number;
+    savesRef: Save[];
+    savesLen: number;
+    countsByMediaId: Map<string, { likesCount: number; commentsCount: number; sharesCount: number; savesCount: number }>;
+  } | null = null;
 
   constructor() {
     this.init();
+  }
+
+  private invalidateIndexes() {
+    this._userIndexCache = null;
+    this._mediaIndexCache = null;
+    this._engagementCountsCache = null;
+  }
+
+  private getUserIndex() {
+    const users = this.data.users;
+    const apiKeys = this.data.api_keys;
+    const revokedLen = Array.isArray(this.data.revoked_api_keys) ? this.data.revoked_api_keys.length : 0;
+    const cached = this._userIndexCache;
+    if (
+      cached &&
+      cached.usersRef === users &&
+      cached.usersLen === users.length &&
+      cached.apiKeysRef === apiKeys &&
+      cached.apiKeysLen === apiKeys.length &&
+      cached.revokedLen === revokedLen
+    ) {
+      return cached;
+    }
+
+    const byId = new Map<string, User>();
+    const byEmailLower = new Map<string, User>();
+    const byFirebaseUid = new Map<string, User>();
+    const byIdentifierLower = new Map<string, User>();
+    const strictOwnersByKeyLower = new Map<string, Set<string>>();
+    const directUserByKey = new Map<string, User>();
+    const keyRecordByKey = new Map<string, ApiKey>();
+    const revokedKeys = new Set<string>(Array.isArray(this.data.revoked_api_keys) ? this.data.revoked_api_keys : []);
+    let firstAdmin: User | undefined;
+    let adminWithAvatar: User | undefined;
+
+    for (const u of users) {
+      if (u.id && !byId.has(u.id)) byId.set(u.id, u);
+      if (u.role === 'admin') {
+        if (!firstAdmin) firstAdmin = u;
+        if (!adminWithAvatar && Boolean((u as any).avatarUrl)) adminWithAvatar = u;
+      }
+      if (u.email) {
+        const em = u.email.toLowerCase();
+        if (!byEmailLower.has(em)) byEmailLower.set(em, u);
+      }
+      if (u.firebaseUid && !byFirebaseUid.has(u.firebaseUid)) {
+        byFirebaseUid.set(u.firebaseUid, u);
+      }
+      if (u.apiKey && !directUserByKey.has(u.apiKey)) {
+        directUserByKey.set(u.apiKey, u);
+      }
+
+      const strictKeys: Array<string | undefined> = [u.id, u.firebaseUid, u.email];
+      if (Array.isArray((u as any).previousIds)) {
+        for (const pid of (u as any).previousIds) strictKeys.push(pid);
+      }
+      for (const raw of strictKeys) {
+        if (!raw) continue;
+        const lower = String(raw).toLowerCase();
+        if (!lower) continue;
+        let ownerSet = strictOwnersByKeyLower.get(lower);
+        if (!ownerSet) {
+          ownerSet = new Set<string>();
+          strictOwnersByKeyLower.set(lower, ownerSet);
+        }
+        ownerSet.add(u.id);
+      }
+
+      const idKeys: Array<string | undefined> = [...strictKeys, u.username];
+      for (const raw of idKeys) {
+        if (!raw) continue;
+        const lower = String(raw).toLowerCase();
+        if (lower && !byIdentifierLower.has(lower)) {
+          byIdentifierLower.set(lower, u);
+        }
+      }
+    }
+
+    const primaryAdmin =
+      adminWithAvatar ||
+      firstAdmin ||
+      byIdentifierLower.get('usr_rajkali_owner') ||
+      byEmailLower.get('rajkalikumar8789@gmail.com');
+
+    for (const k of apiKeys) {
+      if (k.key && !keyRecordByKey.has(k.key)) {
+        keyRecordByKey.set(k.key, k);
+      }
+    }
+
+    const built = {
+      usersRef: users,
+      usersLen: users.length,
+      apiKeysRef: apiKeys,
+      apiKeysLen: apiKeys.length,
+      revokedLen,
+      byId,
+      byEmailLower,
+      byFirebaseUid,
+      byIdentifierLower,
+      strictOwnersByKeyLower,
+      primaryAdmin,
+      keyRecordByKey,
+      directUserByKey,
+      revokedKeys,
+    };
+    this._userIndexCache = built;
+    return built;
+  }
+
+  private getMediaIndex() {
+    const media = this.data.media_files;
+    const cached = this._mediaIndexCache;
+    if (cached && cached.mediaRef === media && cached.mediaLen === media.length) {
+      return cached;
+    }
+    const byId = new Map<string, MediaFile>();
+    for (const m of media) {
+      if (m.id && !byId.has(m.id)) byId.set(m.id, m);
+    }
+    const built = {
+      mediaRef: media,
+      mediaLen: media.length,
+      byId,
+    };
+    this._mediaIndexCache = built;
+    return built;
+  }
+
+  private getEngagementCountsIndex() {
+    const likes = this.data.likes || [];
+    const comments = this.data.comments || [];
+    const shares = this.data.shares || [];
+    const saves = this.data.saves || [];
+    const cached = this._engagementCountsCache;
+    if (
+      cached &&
+      cached.likesRef === likes &&
+      cached.likesLen === likes.length &&
+      cached.commentsRef === comments &&
+      cached.commentsLen === comments.length &&
+      cached.sharesRef === shares &&
+      cached.sharesLen === shares.length &&
+      cached.savesRef === saves &&
+      cached.savesLen === saves.length
+    ) {
+      return cached.countsByMediaId;
+    }
+
+    const countsByMediaId = new Map<string, { likesCount: number; commentsCount: number; sharesCount: number; savesCount: number }>();
+    const ensureEntry = (mediaId: string) => {
+      let entry = countsByMediaId.get(mediaId);
+      if (!entry) {
+        entry = { likesCount: 0, commentsCount: 0, sharesCount: 0, savesCount: 0 };
+        countsByMediaId.set(mediaId, entry);
+      }
+      return entry;
+    };
+
+    for (const l of likes) {
+      if (l?.mediaId) ensureEntry(l.mediaId).likesCount += 1;
+    }
+    for (const c of comments) {
+      if (c?.mediaId) ensureEntry(c.mediaId).commentsCount += 1;
+    }
+    for (const s of shares) {
+      if (s?.mediaId) ensureEntry(s.mediaId).sharesCount += 1;
+    }
+    for (const s of saves) {
+      if (s?.mediaId) ensureEntry(s.mediaId).savesCount += 1;
+    }
+
+    this._engagementCountsCache = {
+      likesRef: likes,
+      likesLen: likes.length,
+      commentsRef: comments,
+      commentsLen: comments.length,
+      sharesRef: shares,
+      sharesLen: shares.length,
+      savesRef: saves,
+      savesLen: saves.length,
+      countsByMediaId,
+    };
+    return countsByMediaId;
   }
 
   private init() {
@@ -611,6 +827,7 @@ class Database {
       else next[k] = Array.isArray(parsed[k]) ? parsed[k] : [];
     }
     this.data = next;
+    this.invalidateIndexes();
     this.registerConfiguredMasterKey();
     this.compactNotificationAvatars();
   }
@@ -666,6 +883,7 @@ class Database {
 
   private persist() {
     this.__dirty = true;
+    this.invalidateIndexes();
     return;
     try {
       const dataStr = JSON.stringify(this.data, null, 2);
@@ -704,29 +922,24 @@ class Database {
   findUserByEmail(email: string): User | undefined {
     const clean = String(email || '').trim().toLowerCase();
     if (!clean) return undefined;
-    return this.data.users.find(u => u.email && u.email.toLowerCase() === clean);
+    return this.getUserIndex().byEmailLower.get(clean);
   }
 
   findUserById(id: string): User | undefined {
-    return this.data.users.find(u => u.id === id);
+    if (!id) return undefined;
+    return this.getUserIndex().byId.get(id);
   }
 
   findUserByFirebaseUid(firebaseUid: string): User | undefined {
     if (!firebaseUid) return undefined;
-    return this.data.users.find(u => u.firebaseUid === firebaseUid);
+    return this.getUserIndex().byFirebaseUid.get(firebaseUid);
   }
 
   findUserByIdentifier(identifier?: string): User | undefined {
     if (!identifier) return undefined;
     const clean = String(identifier).trim().toLowerCase();
     if (!clean || clean === 'usr_anonymous' || clean === 'anonymous') return undefined;
-    return this.data.users.find(u =>
-      u.id.toLowerCase() === clean ||
-      (u.email && u.email.toLowerCase() === clean) ||
-      (u.firebaseUid && u.firebaseUid.toLowerCase() === clean) ||
-      (u.username && u.username.toLowerCase() === clean) ||
-      (Array.isArray((u as any).previousIds) && (u as any).previousIds.some((pid: string) => String(pid).toLowerCase() === clean))
-    );
+    return this.getUserIndex().byIdentifierLower.get(clean);
   }
 
   resolveCanonicalUserId(rawIdentifier?: string): string {
@@ -755,16 +968,9 @@ class Database {
   private isIdentifierOwnedByAnotherUser(identifier: string, currentUserId: string): boolean {
     const clean = String(identifier || '').trim().toLowerCase();
     if (!clean || clean === 'usr_anonymous' || clean === 'anonymous') return false;
-    return this.data.users.some(u => {
-      if (u.id === currentUserId) return false;
-      if (u.id.toLowerCase() === clean) return true;
-      if (u.firebaseUid && u.firebaseUid.toLowerCase() === clean) return true;
-      if (u.email && u.email.toLowerCase() === clean) return true;
-      if (Array.isArray((u as any).previousIds) && (u as any).previousIds.some((pid: string) => String(pid).toLowerCase() === clean)) {
-        return true;
-      }
-      return false;
-    });
+    const owners = this.getUserIndex().strictOwnersByKeyLower.get(clean);
+    if (!owners || owners.size === 0) return false;
+    return owners.size > 1 || !owners.has(currentUserId);
   }
 
   private getStrictNotificationOwnerAliases(user?: User, fallbackIdentifier?: string): Set<string> {
@@ -1375,7 +1581,7 @@ class Database {
 
   private isApiKeyRevoked(apiKey: string): boolean {
     if (!apiKey) return false;
-    return Array.isArray(this.data.revoked_api_keys) && this.data.revoked_api_keys.includes(apiKey);
+    return this.getUserIndex().revokedKeys.has(apiKey);
   }
 
   isVerifiedAccount(user?: User | null): boolean {
@@ -1716,17 +1922,19 @@ class Database {
   }
 
   findUserByApiKey(apiKey: string): User | undefined {
-    if (!apiKey || this.isApiKeyRevoked(apiKey)) return undefined;
+    if (!apiKey) return undefined;
+    const idx = this.getUserIndex();
+    if (idx.revokedKeys.has(apiKey)) return undefined;
 
     // Check registered api_keys table first so revoked keys never fall through
-    const keyRecord = this.data.api_keys.find(k => k.key === apiKey);
+    const keyRecord = idx.keyRecordByKey.get(apiKey);
     if (keyRecord) {
       keyRecord.lastUsedAt = new Date().toISOString();
-      return this.findUserById(keyRecord.userId);
+      return idx.byId.get(keyRecord.userId);
     }
 
     // Legacy user primary key fallback (only if non-empty and not in revoked list)
-    const directUser = this.data.users.find(u => u.apiKey && u.apiKey === apiKey);
+    const directUser = idx.directUserByKey.get(apiKey);
     if (directUser) return directUser;
 
     return undefined;
@@ -2123,7 +2331,8 @@ class Database {
 
   // Media Operations
   getAllMedia(filter?: { userId?: string; userEmail?: string; mediaType?: 'image' | 'video' | 'audio'; search?: string; folder?: string; sort?: string }): MediaFile[] {
-    let result = [...this.data.media_files];
+    let result: MediaFile[] = this.data.media_files;
+    let copied = false;
 
     if (filter?.userEmail) {
       const targetEmail = filter.userEmail.toLowerCase().trim();
@@ -2135,6 +2344,7 @@ class Database {
         const creator = this.findUserByIdentifier(m.userId);
         return creator && creator.email && creator.email.toLowerCase() === targetEmail;
       });
+      copied = true;
     }
 
     if (filter?.userId) {
@@ -2144,32 +2354,43 @@ class Database {
         aliasSet.has(String(m.userId || '').toLowerCase()) ||
         (targetUser?.email && m.userEmail?.toLowerCase() === targetUser.email.toLowerCase())
       );
+      copied = true;
     }
 
     if (filter?.mediaType) {
       result = result.filter(m => m.mediaType === filter.mediaType);
+      copied = true;
     }
 
     if (filter?.folder && filter.folder !== 'all') {
-      result = result.filter(m => m.folder?.toLowerCase() === filter.folder?.toLowerCase());
+      const folderLower = filter.folder.toLowerCase();
+      result = result.filter(m => m.folder?.toLowerCase() === folderLower);
+      copied = true;
     }
 
     if (filter?.search) {
       const q = filter.search.toLowerCase().trim();
-      result = result.filter(m => 
+      result = result.filter(m =>
         m.originalName.toLowerCase().includes(q) ||
         m.storedName.toLowerCase().includes(q) ||
         m.tags?.some(t => t.toLowerCase().includes(q)) ||
         m.mimeType.toLowerCase().includes(q)
       );
+      copied = true;
+    }
+
+    if (!copied) {
+      result = [...result];
     }
 
     // Sort
     const sortMode = filter?.sort || 'newest';
-    if (sortMode === 'newest') {
-      result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    } else if (sortMode === 'oldest') {
-      result.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    if (sortMode === 'newest' || sortMode === 'oldest') {
+      const dir = sortMode === 'newest' ? -1 : 1;
+      return result
+        .map((m, idx) => ({ m, idx, ts: Date.parse(m.createdAt || '') || 0 }))
+        .sort((a, b) => (a.ts - b.ts) * dir || (a.idx - b.idx))
+        .map(x => x.m);
     } else if (sortMode === 'name_asc') {
       result.sort((a, b) => a.originalName.localeCompare(b.originalName));
     } else if (sortMode === 'name_desc') {
@@ -2184,16 +2405,16 @@ class Database {
   }
 
   getMediaById(id: string): MediaFile | undefined {
-    return this.data.media_files.find(m => m.id === id);
+    if (!id) return undefined;
+    return this.getMediaIndex().byId.get(id);
   }
 
   getMediaEngagementCounts(mediaId: string) {
-    return {
-      likesCount: this.data.likes.filter(l => l.mediaId === mediaId).length,
-      commentsCount: this.data.comments.filter(c => c.mediaId === mediaId).length,
-      sharesCount: this.data.shares.filter(s => s.mediaId === mediaId).length,
-      savesCount: this.data.saves.filter(s => s.mediaId === mediaId).length
-    };
+    const counts = this.getEngagementCountsIndex().get(mediaId);
+    if (!counts) {
+      return { likesCount: 0, commentsCount: 0, sharesCount: 0, savesCount: 0 };
+    }
+    return { ...counts };
   }
 
   addMediaFile(media: Omit<MediaFile, 'id' | 'createdAt' | 'updatedAt'>): MediaFile {
@@ -2539,12 +2760,7 @@ class Database {
       const preferred = this.findUserByIdentifier(preferredIdentifier);
       if (preferred && preferred.role === 'admin') return preferred;
     }
-    return (
-      this.data.users.find(u => u.role === 'admin' && Boolean((u as any).avatarUrl)) ||
-      this.data.users.find(u => u.role === 'admin') ||
-      this.findUserByIdentifier('usr_rajkali_owner') ||
-      this.findUserByEmail('rajkalikumar8789@gmail.com')
-    );
+    return this.getUserIndex().primaryAdmin;
   }
 
   private isAdminSystemActor(actorId?: string, notif?: Partial<Notification>): boolean {
@@ -2574,16 +2790,30 @@ class Database {
     return false;
   }
 
-  presentNotification(n: Notification, baseUrl: string = ''): Notification {
+  presentNotification(
+    n: Notification,
+    baseUrl: string = '',
+    actorCache?: Map<string, User | undefined>,
+    cachedPrimaryAdmin?: User | undefined
+  ): Notification {
     if (!n) return n;
     const actorId = String((n as any).actorId || '');
-    const actorUser = actorId ? this.findUserByIdentifier(actorId) : undefined;
+    let actorUser: User | undefined;
+    if (actorId) {
+      if (actorCache && actorCache.has(actorId)) {
+        actorUser = actorCache.get(actorId);
+      } else {
+        actorUser = this.findUserByIdentifier(actorId);
+        if (actorCache) actorCache.set(actorId, actorUser);
+      }
+    }
     const isAdminActor = actorUser?.role === 'admin' || this.isAdminSystemActor(actorId, n);
     let resolvedAvatar = String(n.actorAvatar || '');
 
     if (isAdminActor) {
       const adminUser =
         (actorUser?.role === 'admin' ? actorUser : undefined) ||
+        cachedPrimaryAdmin ||
         this.getPrimaryAdminUser(actorId);
       const adminSavedAvatar = String((adminUser as any)?.avatarUrl || '').trim();
       if (adminSavedAvatar) {
@@ -2747,25 +2977,39 @@ class Database {
     const ownerUser = this.findUserByIdentifier(userId);
     const aliasSet = this.getStrictNotificationOwnerAliases(ownerUser, userId);
     const ownerCanonicalId = ownerUser?.id;
+    const actorCache = new Map<string, User | undefined>();
+    const defaultAdmin = this.getPrimaryAdminUser();
+
     return this.data.notifications
       .filter(n => this.notificationBelongsToOwner(n, aliasSet, ownerCanonicalId))
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .map(n => {
+      .map((n, idx) => ({ n, idx, ts: Date.parse(n.createdAt || '') || 0 }))
+      .sort((a, b) => (b.ts - a.ts) || (a.idx - b.idx))
+      .map(({ n }) => {
         const normalized = ownerCanonicalId && n.userId !== ownerCanonicalId
           ? { ...n, userId: ownerCanonicalId, ownerId: ownerCanonicalId }
           : n;
-        return this.presentNotification(normalized, baseUrl);
+        return this.presentNotification(normalized, baseUrl, actorCache, defaultAdmin);
       });
   }
 
   getAllNotifications(baseUrl: string = ''): Array<Notification & { recipientName?: string; recipientAvatar?: string }> {
-    return [...this.data.notifications]
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .map(n => {
-        const presented = this.presentNotification(n, baseUrl);
-        const recipientUser = this.findUserByIdentifier(
-          n.ownerId || n.userId || n.recipientEmail || n.recipientFirebaseUid
-        );
+    const actorCache = new Map<string, User | undefined>();
+    const defaultAdmin = this.getPrimaryAdminUser();
+    const resolveCachedUser = (rawKey?: string) => {
+      if (!rawKey) return undefined;
+      if (actorCache.has(rawKey)) return actorCache.get(rawKey);
+      const u = this.findUserByIdentifier(rawKey);
+      actorCache.set(rawKey, u);
+      return u;
+    };
+
+    return this.data.notifications
+      .map((n, idx) => ({ n, idx, ts: Date.parse(n.createdAt || '') || 0 }))
+      .sort((a, b) => (b.ts - a.ts) || (a.idx - b.idx))
+      .map(({ n }) => {
+        const presented = this.presentNotification(n, baseUrl, actorCache, defaultAdmin);
+        const recipientKey = n.ownerId || n.userId || n.recipientEmail || n.recipientFirebaseUid;
+        const recipientUser = resolveCachedUser(recipientKey);
         const recipientAvatarRaw = recipientUser ? String((recipientUser as any).avatarUrl || '') : '';
         const recipientAvatar =
           baseUrl && recipientAvatarRaw && !recipientAvatarRaw.startsWith('data:')
@@ -2965,12 +3209,19 @@ class Database {
   }
 
   getComments(mediaId?: string): Comment[] {
-    if (mediaId) {
-      return this.data.comments
-        .filter(c => c.mediaId === mediaId)
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    }
-    return this.data.comments.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const items = mediaId
+      ? this.data.comments.filter(c => c.mediaId === mediaId)
+      : [...this.data.comments];
+    if (items.length <= 1) return items;
+    return items
+      .map(c => ({ c, t: Date.parse(c.createdAt) || 0 }))
+      .sort((a, b) => b.t - a.t)
+      .map(x => x.c);
+  }
+
+  getCommentById(commentId: string): Comment | undefined {
+    if (!commentId) return undefined;
+    return this.data.comments.find(c => c.id === commentId);
   }
 
   /**
@@ -3106,12 +3357,23 @@ class Database {
     const resolvedFallback = fallbackIdentifier ? this.resolveCanonicalUserId(fallbackIdentifier) : '';
     const canonicalOwner = (user?.id || resolvedFallback || '').toLowerCase();
     const aliasSet = this.getUserAliasIds(user, fallbackIdentifier);
+    const canonCache = new Map<string, string>();
+
+    const resolveCachedCanonLower = (rawId?: string): string => {
+      const key = String(rawId || '').trim();
+      if (!key) return '';
+      const hit = canonCache.get(key);
+      if (hit !== undefined) return hit;
+      const canon = String(this.resolveCanonicalUserId(key)).toLowerCase();
+      canonCache.set(key, canon);
+      return canon;
+    };
 
     const matchesTarget = (rawId?: string) => {
       const lower = String(rawId || '').trim().toLowerCase();
       if (!lower) return false;
       if (aliasSet.has(lower)) return true;
-      const canon = String(this.resolveCanonicalUserId(rawId)).toLowerCase();
+      const canon = resolveCachedCanonLower(rawId);
       return Boolean(canonicalOwner && canon === canonicalOwner);
     };
 
@@ -3120,13 +3382,13 @@ class Database {
 
     for (const f of (this.data.follows || [])) {
       if (matchesTarget(f.followingId)) {
-        const actorKey = String(this.resolveCanonicalUserId(f.followerId)).toLowerCase();
+        const actorKey = resolveCachedCanonLower(f.followerId);
         if (actorKey && actorKey !== 'usr_anonymous' && actorKey !== canonicalOwner && !followersByActor.has(actorKey)) {
           followersByActor.set(actorKey, f);
         }
       }
       if (matchesTarget(f.followerId)) {
-        const targetKey = String(this.resolveCanonicalUserId(f.followingId)).toLowerCase();
+        const targetKey = resolveCachedCanonLower(f.followingId);
         if (targetKey && targetKey !== 'usr_anonymous' && targetKey !== canonicalOwner && !followingByTarget.has(targetKey)) {
           followingByTarget.set(targetKey, f);
         }
@@ -3177,15 +3439,25 @@ class Database {
     const effectiveFollowingId = followingUser?.id || resolvedFollowingId;
     const followerAliases = this.getUserAliasIds(followerUser, effectiveFollowerId);
     const followingAliases = this.getUserAliasIds(followingUser, effectiveFollowingId);
+    const effectiveFollowerLower = effectiveFollowerId.toLowerCase();
+    const effectiveFollowingLower = effectiveFollowingId.toLowerCase();
+    const canonCache = new Map<string, string>();
+    const canonLower = (raw?: string): string => {
+      const k = String(raw || '').trim();
+      if (!k) return '';
+      const hit = canonCache.get(k);
+      if (hit !== undefined) return hit;
+      const val = String(this.resolveCanonicalUserId(k)).toLowerCase();
+      canonCache.set(k, val);
+      return val;
+    };
 
     const matchesPair = (f: Follow) => {
       const fFrom = String(f.followerId || '').trim().toLowerCase();
+      const isFrom = followerAliases.has(fFrom) || canonLower(f.followerId) === effectiveFollowerLower;
+      if (!isFrom) return false;
       const fTo = String(f.followingId || '').trim().toLowerCase();
-      const fromCanon = String(this.resolveCanonicalUserId(f.followerId)).toLowerCase();
-      const toCanon = String(this.resolveCanonicalUserId(f.followingId)).toLowerCase();
-      const isFrom = followerAliases.has(fFrom) || fromCanon === effectiveFollowerId.toLowerCase();
-      const isTo = followingAliases.has(fTo) || toCanon === effectiveFollowingId.toLowerCase();
-      return isFrom && isTo;
+      return followingAliases.has(fTo) || canonLower(f.followingId) === effectiveFollowingLower;
     };
 
     if (effectiveFollowerId === effectiveFollowingId) {
@@ -3352,32 +3624,43 @@ class Database {
         const r = String(c.receiverId || '').toLowerCase();
         return (user1Aliases.has(s) && user2Aliases.has(r)) || (user2Aliases.has(s) && user1Aliases.has(r));
       })
-      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      .map((c, idx) => ({ c, idx, ts: Date.parse(c.createdAt || '') || 0 }))
+      .sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx))
+      .map(x => x.c);
   }
 
   getUserChatThreads(userId: string): { contactId: string; contactName: string; lastMessage: ChatMessage; unreadCount: number }[] {
     const userAliases = this.getUserAliasIds(this.findUserByIdentifier(userId), userId);
-    const userMessages = this.data.chats.filter(
-      c => userAliases.has(String(c.senderId || '').toLowerCase()) || userAliases.has(String(c.receiverId || '').toLowerCase())
-    );
-    const contactMap = new Map<string, { contactName: string; lastMessage: ChatMessage; unreadCount: number }>();
+    const canonCache = new Map<string, string>();
+    const contactMap = new Map<string, { contactName: string; lastMessage: ChatMessage; lastTs: number; unreadCount: number }>();
 
-    for (const msg of userMessages) {
-      const sentByMe = userAliases.has(String(msg.senderId || '').toLowerCase());
+    for (const msg of this.data.chats) {
+      const senderLower = String(msg.senderId || '').toLowerCase();
+      const receiverLower = String(msg.receiverId || '').toLowerCase();
+      const sentByMe = userAliases.has(senderLower);
+      const receivedByMe = userAliases.has(receiverLower);
+      if (!sentByMe && !receivedByMe) continue;
+
       const rawContactId = sentByMe ? msg.receiverId : msg.senderId;
-      const contactId = this.resolveCanonicalUserId(rawContactId);
+      let contactId = canonCache.get(rawContactId);
+      if (!contactId) {
+        contactId = this.resolveCanonicalUserId(rawContactId);
+        canonCache.set(rawContactId, contactId);
+      }
       const contactUser = this.findUserByIdentifier(contactId);
       const contactName = sentByMe
         ? (contactUser?.name || msg.receiverName || 'User')
         : (contactUser?.name || msg.senderName || 'User');
 
       const existing = contactMap.get(contactId);
-      const isUnread = !sentByMe && userAliases.has(String(msg.receiverId || '').toLowerCase()) && !msg.isRead;
+      const isUnread = !sentByMe && receivedByMe && !msg.isRead;
+      const msgTs = Date.parse(msg.createdAt || '') || 0;
 
-      if (!existing || new Date(msg.createdAt).getTime() > new Date(existing.lastMessage.createdAt).getTime()) {
+      if (!existing || msgTs > existing.lastTs) {
         contactMap.set(contactId, {
           contactName,
           lastMessage: msg,
+          lastTs: msgTs,
           unreadCount: (existing?.unreadCount || 0) + (isUnread ? 1 : 0)
         });
       } else if (isUnread && existing) {
@@ -3385,17 +3668,21 @@ class Database {
       }
     }
 
-    return Array.from(contactMap.entries()).map(([contactId, data]) => {
-      const contactUser = this.findUserByIdentifier(contactId);
-      const contactAvatar = (contactUser as any)?.avatarUrl || (contactUser as any)?.userAvatar || '';
-      return {
-        contactId,
-        contactName: data.contactName,
-        contactAvatar,
-        lastMessage: data.lastMessage,
-        unreadCount: data.unreadCount
-      };
-    }).sort((a, b) => new Date(b.lastMessage.createdAt).getTime() - new Date(a.lastMessage.createdAt).getTime());
+    return Array.from(contactMap.entries())
+      .map(([contactId, data]) => {
+        const contactUser = this.findUserByIdentifier(contactId);
+        const contactAvatar = (contactUser as any)?.avatarUrl || (contactUser as any)?.userAvatar || '';
+        return {
+          contactId,
+          contactName: data.contactName,
+          contactAvatar,
+          lastMessage: data.lastMessage,
+          unreadCount: data.unreadCount,
+          _ts: data.lastTs,
+        };
+      })
+      .sort((a, b) => b._ts - a._ts)
+      .map(({ _ts, ...thread }) => thread);
   }
 
   markChatRead(messageId: string, userId: string): boolean {
@@ -5762,19 +6049,76 @@ class Database {
       return true;
     });
 
+    // Pre-aggregate engagement and follow counts in single passes (O(U + M + L + C + Sh + Sv + F))
+    const likesByMedia = new Map<string, number>();
+    for (const l of this.data.likes || []) likesByMedia.set(l.mediaId, (likesByMedia.get(l.mediaId) || 0) + 1);
+    const commentsByMedia = new Map<string, number>();
+    for (const c of this.data.comments || []) commentsByMedia.set(c.mediaId, (commentsByMedia.get(c.mediaId) || 0) + 1);
+    const sharesByMedia = new Map<string, number>();
+    for (const s of this.data.shares || []) sharesByMedia.set(s.mediaId, (sharesByMedia.get(s.mediaId) || 0) + 1);
+    const savesByMedia = new Map<string, number>();
+    for (const s of this.data.saves || []) savesByMedia.set(s.mediaId, (savesByMedia.get(s.mediaId) || 0) + 1);
+
+    const mediaByUserId = new Map<string, MediaFile[]>();
+    for (const m of this.data.media_files || []) {
+      const owner = this.findUserByIdentifier(m.userId) || (m.userEmail ? this.findUserByEmail(m.userEmail) : undefined);
+      const ownerId = owner?.id || m.userId;
+      if (!ownerId) continue;
+      const list = mediaByUserId.get(ownerId);
+      if (list) list.push(m);
+      else mediaByUserId.set(ownerId, [m]);
+    }
+
+    const followersMap = new Map<string, Set<string>>();
+    const followingMap = new Map<string, Set<string>>();
+    const canonCache = new Map<string, string>();
+    const canonId = (raw?: string): string => {
+      const k = String(raw || '').trim();
+      if (!k) return '';
+      const hit = canonCache.get(k);
+      if (hit !== undefined) return hit;
+      const v = String(this.resolveCanonicalUserId(k)).toLowerCase();
+      canonCache.set(k, v);
+      return v;
+    };
+    for (const f of this.data.follows || []) {
+      const fromKey = canonId(f.followerId);
+      const toKey = canonId(f.followingId);
+      if (!fromKey || !toKey || fromKey === 'usr_anonymous' || toKey === 'usr_anonymous' || fromKey === toKey) continue;
+      let toFollowers = followersMap.get(toKey);
+      if (!toFollowers) { toFollowers = new Set(); followersMap.set(toKey, toFollowers); }
+      toFollowers.add(fromKey);
+      let fromFollowing = followingMap.get(fromKey);
+      if (!fromFollowing) { fromFollowing = new Set(); followingMap.set(fromKey, fromFollowing); }
+      fromFollowing.add(toKey);
+    }
+
     return uniqueUsers.map(u => {
-      const aliasSet = this.getUserAliasIds(u, u.id);
-      const userMedia = this.data.media_files.filter(
-        m => aliasSet.has(String(m.userId || '').toLowerCase()) ||
-             (u.email && m.userEmail?.toLowerCase() === u.email.toLowerCase())
-      );
-      const mediaIdSet = new Set(userMedia.map(m => m.id));
-      const userLikes = this.data.likes.filter(l => mediaIdSet.has(l.mediaId)).length;
-      const userComments = this.data.comments.filter(c => mediaIdSet.has(c.mediaId)).length;
-      const userShares = this.data.shares.filter(s => mediaIdSet.has(s.mediaId)).length;
-      const userSaves = this.data.saves.filter(s => mediaIdSet.has(s.mediaId)).length;
-      const userViews = userMedia.reduce((sum, m) => sum + (m.viewsCount || 0), 0);
-      const followStats = this.computeUserFollowCounts(u, u.id);
+      const userMedia = mediaByUserId.get(u.id) || [];
+      let userLikes = 0;
+      let userComments = 0;
+      let userShares = 0;
+      let userSaves = 0;
+      let userViews = 0;
+      for (const m of userMedia) {
+        userLikes += likesByMedia.get(m.id) || 0;
+        userComments += commentsByMedia.get(m.id) || 0;
+        userShares += sharesByMedia.get(m.id) || 0;
+        userSaves += savesByMedia.get(m.id) || 0;
+        userViews += m.viewsCount || 0;
+      }
+
+      const uKey = u.id.toLowerCase();
+      const serverFollowers = followersMap.get(uKey)?.size || 0;
+      const serverFollowing = followingMap.get(uKey)?.size || 0;
+      const hasFollowersOffset = (u as any).externalFollowersOffset !== undefined;
+      const hasFollowingOffset = (u as any).externalFollowingOffset !== undefined;
+      const followersCount = hasFollowersOffset
+        ? Math.max(0, Number((u as any).externalFollowersOffset) || 0) + serverFollowers
+        : (serverFollowers > 0 ? serverFollowers : (u.followersCount || 0));
+      const followingCount = hasFollowingOffset
+        ? Math.max(0, Number((u as any).externalFollowingOffset) || 0) + serverFollowing
+        : (serverFollowing > 0 ? serverFollowing : (u.followingCount || 0));
 
       let badge = 'Creator';
       if (u.role === 'admin') badge = 'Official Admin';
@@ -5792,8 +6136,8 @@ class Database {
         email: u.email,
         role: u.role,
         avatarUrl: (u as any).avatarUrl || '',
-        followersCount: followStats.followersCount,
-        followingCount: followStats.followingCount,
+        followersCount,
+        followingCount,
         postsCount: userMedia.length,
         mediaCount: userMedia.length,
         likesCount: userLikes,
@@ -6153,7 +6497,7 @@ class Database {
     const viewerUser = currentUserId ? this.findUserByIdentifier(currentUserId) : undefined;
     const viewerAliasSet = currentUserId ? this.getUserAliasIds(viewerUser, currentUserId) : new Set<string>();
 
-    const mediaById = new Map<string, MediaFile>(this.data.media_files.map(m => [m.id, m]));
+    const mediaById = this.getMediaIndex().byId;
 
     // Aggregate per-media engagement metrics once for fast scoring & response hydration
     const likesCountMap = new Map<string, number>();
@@ -6201,6 +6545,40 @@ class Database {
       });
     }
 
+    const viewerFollowingCanonicalIds = new Set<string>();
+    const followersCountByCanonId = new Map<string, number>();
+    const canonFeedCache = new Map<string, string>();
+    const resolveFeedCanonLower = (raw?: string): string => {
+      const k = String(raw || '').trim();
+      if (!k) return '';
+      const hit = canonFeedCache.get(k);
+      if (hit !== undefined) return hit;
+      const val = String(this.resolveCanonicalUserId(k)).toLowerCase();
+      canonFeedCache.set(k, val);
+      return val;
+    };
+    const viewerCanonLower = currentUserId ? resolveFeedCanonLower(currentUserId) : '';
+    const followersDedupByTarget = new Map<string, Set<string>>();
+    for (const f of this.data.follows || []) {
+      const fromKey = resolveFeedCanonLower(f.followerId);
+      const toKey = resolveFeedCanonLower(f.followingId);
+      if (!fromKey || !toKey || fromKey === 'usr_anonymous' || toKey === 'usr_anonymous' || fromKey === toKey) continue;
+      let set = followersDedupByTarget.get(toKey);
+      if (!set) { set = new Set(); followersDedupByTarget.set(toKey, set); }
+      set.add(fromKey);
+      if (
+        currentUserId &&
+        (viewerAliasSet.has(String(f.followerId || '').toLowerCase()) || (viewerCanonLower && fromKey === viewerCanonLower))
+      ) {
+        viewerFollowingCanonicalIds.add(toKey);
+        const rawTo = String(f.followingId || '').trim().toLowerCase();
+        if (rawTo) viewerFollowingCanonicalIds.add(rawTo);
+      }
+    }
+    for (const [targetKey, set] of followersDedupByTarget.entries()) {
+      followersCountByCanonId.set(targetKey, set.size);
+    }
+
     const creatorMetaCache = new Map<
       string,
       {
@@ -6228,18 +6606,26 @@ class Database {
         (creator?.email ? creator.email.split('@')[0] : `user_${(video.userId || 'guest').slice(0, 6)}`);
       const creatorAvatar = (creator as any)?.avatarUrl || video.userAvatar || '';
 
-      const followStats = this.computeUserFollowCounts(creator, video.userId);
-      const followersCount = followStats.followersCount;
-      const followingCount = followStats.followingCount;
-      const isFollowing = currentUserId
-        ? (this.data.follows || []).some(
-            f =>
-              (viewerAliasSet.has(String(f.followerId || '').toLowerCase()) ||
-                String(this.resolveCanonicalUserId(f.followerId)).toLowerCase() === currentUserId.toLowerCase()) &&
-              (creatorAliasSet.has(String(f.followingId || '').toLowerCase()) ||
-                (creator?.id && String(this.resolveCanonicalUserId(f.followingId)).toLowerCase() === creator.id.toLowerCase()))
-          )
-        : false;
+      const targetCanonKey = String(creator?.id || resolveFeedCanonLower(video.userId)).toLowerCase();
+      const serverFollowers = followersCountByCanonId.get(targetCanonKey) || 0;
+      const followersCount = creator && (creator as any).externalFollowersOffset !== undefined
+        ? Math.max(0, Number((creator as any).externalFollowersOffset) || 0) + serverFollowers
+        : (serverFollowers > 0 ? serverFollowers : (creator?.followersCount || 0));
+      const followingCount = creator?.followingCount || 0;
+
+      let isFollowing = false;
+      if (currentUserId && viewerFollowingCanonicalIds.size > 0) {
+        if (viewerFollowingCanonicalIds.has(targetCanonKey)) {
+          isFollowing = true;
+        } else {
+          for (const alias of creatorAliasSet) {
+            if (viewerFollowingCanonicalIds.has(alias)) {
+              isFollowing = true;
+              break;
+            }
+          }
+        }
+      }
 
       const meta = {
         creator,
@@ -7526,6 +7912,7 @@ class Database {
 
     const computed = this.computeLiveChallengeMetricsForUser(challenge, canonicalUserId);
     const nowIso = new Date(nowMs).toISOString();
+    let changed = false;
 
     if (!progress) {
       progress = {
@@ -7545,16 +7932,36 @@ class Database {
         updatedAt: nowIso,
       };
       this.data.creator_challenge_progress.push(progress);
+      changed = true;
     } else {
-      progress.userName = user?.name || progress.userName;
-      progress.userEmail = user?.email || progress.userEmail;
-      progress.userAvatar = (user as any)?.avatarUrl || progress.userAvatar;
-      progress.originalVideosCount = computed.originalVideosCount;
-      progress.qualifyingVideosCount = computed.qualifyingVideosCount;
-      progress.totalValidViews = computed.totalValidViews;
-      progress.isEligible = computed.isEligible || progress.bonusCredited;
-      progress.videoBreakdown = computed.videoBreakdown;
-      progress.updatedAt = nowIso;
+      const nextUserName = user?.name || progress.userName;
+      const nextUserEmail = user?.email || progress.userEmail;
+      const nextUserAvatar = (user as any)?.avatarUrl || progress.userAvatar;
+      const nextIsEligible = computed.isEligible || progress.bonusCredited;
+      const breakdownChanged =
+        (progress.videoBreakdown?.length || 0) !== computed.videoBreakdown.length ||
+        JSON.stringify(progress.videoBreakdown) !== JSON.stringify(computed.videoBreakdown);
+      if (
+        progress.userName !== nextUserName ||
+        progress.userEmail !== nextUserEmail ||
+        progress.userAvatar !== nextUserAvatar ||
+        progress.originalVideosCount !== computed.originalVideosCount ||
+        progress.qualifyingVideosCount !== computed.qualifyingVideosCount ||
+        progress.totalValidViews !== computed.totalValidViews ||
+        progress.isEligible !== nextIsEligible ||
+        breakdownChanged
+      ) {
+        progress.userName = nextUserName;
+        progress.userEmail = nextUserEmail;
+        progress.userAvatar = nextUserAvatar;
+        progress.originalVideosCount = computed.originalVideosCount;
+        progress.qualifyingVideosCount = computed.qualifyingVideosCount;
+        progress.totalValidViews = computed.totalValidViews;
+        progress.isEligible = nextIsEligible;
+        progress.videoBreakdown = computed.videoBreakdown;
+        progress.updatedAt = nowIso;
+        changed = true;
+      }
     }
 
     let newlyCredited = false;
@@ -7563,9 +7970,12 @@ class Database {
       const creditResult = this.creditChallengeBonusOnce(challenge, canonicalUserId, progress);
       newlyCredited = creditResult.credited;
       transaction = creditResult.transaction;
+      if (newlyCredited) changed = true;
     }
 
-    this.persist();
+    if (changed) {
+      this.persist();
+    }
     return { challenge, progress, newlyCredited, transaction };
   }
 
