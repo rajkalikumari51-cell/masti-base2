@@ -268,6 +268,10 @@ function MainLayout() {
                 media={media}
                 loading={loadingMedia}
                 onRefresh={fetchMedia}
+                onMediaPatched={(mediaId, patch) => {
+                  setMedia(prev => prev.map(m => (m.id === mediaId ? { ...m, ...patch } : m)));
+                  setSelectedVideo(prev => (prev?.id === mediaId ? { ...prev, ...patch } : prev));
+                }}
                 onSelectVideo={(item) => setSelectedVideo(item)}
                 onSelectImage={(item) => setSelectedImage(item)}
                 onSelectAudio={(item) => setSelectedAudio(item)}
