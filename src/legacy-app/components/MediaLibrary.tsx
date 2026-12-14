@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { MediaFile, MediaType, CreatorProfileItem } from '../types.js';
 import { api, formatBytes, formatDate, resolveMediaUrl } from '../services/api.js';
@@ -72,6 +72,7 @@ interface MediaLibraryProps {
   media: MediaFile[];
   loading: boolean;
   onRefresh: (showSuccessToast?: boolean, silent?: boolean) => void;
+  onMediaPatched?: (mediaId: string, patch: Partial<MediaFile>) => void;
   onSelectVideo: (media: MediaFile) => void;
   onSelectImage: (media: MediaFile) => void;
   onSelectAudio?: (media: MediaFile) => void;
@@ -112,6 +113,7 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
   media,
   loading,
   onRefresh,
+  onMediaPatched,
   onSelectVideo,
   onSelectImage,
   onSelectAudio,
@@ -187,6 +189,8 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
   const [commentsCounts, setCommentsCounts] = useState<Record<string, number>>({});
   const [sharesCounts, setSharesCounts] = useState<Record<string, number>>({});
   const [savesCounts, setSavesCounts] = useState<Record<string, number>>({});
+  const socialSeqRef = useRef<Record<string, number>>({});
+  const pendingSocialRequestsRef = useRef<Map<string, number>>(new Map());
 
   const { isAuthenticated, user, isAdmin } = useAuth();
   const { showToast } = useToast();
@@ -336,10 +340,19 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
   }, [isAuthenticated, user?.id]);
 
   useEffect(() => {
-    setLikesCounts({});
-    setCommentsCounts({});
-    setSharesCounts({});
-    setSavesCounts({});
+    const pruneStaleOverrides = (prev: Record<string, number>, prefix: string) => {
+      const next: Record<string, number> = {};
+      for (const [id, val] of Object.entries(prev)) {
+        if ((pendingSocialRequestsRef.current.get(`${prefix}:${id}`) || 0) > 0) {
+          next[id] = val;
+        }
+      }
+      return next;
+    };
+    setLikesCounts((prev) => pruneStaleOverrides(prev, 'like'));
+    setCommentsCounts((prev) => pruneStaleOverrides(prev, 'comment'));
+    setSharesCounts((prev) => pruneStaleOverrides(prev, 'share'));
+    setSavesCounts((prev) => pruneStaleOverrides(prev, 'bookmark'));
   }, [media]);
 
   useEffect(() => {
@@ -524,38 +537,103 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
     };
   }, [selectedCreatorDetail, deleteConfirmId, isBatchDeleting, editingMedia, inspectedMedia, deletingCreatorTarget, isBulkDeletingCreators]);
 
+  const beginPendingSocial = (key: string) => {
+    const seq = (socialSeqRef.current[key] || 0) + 1;
+    socialSeqRef.current[key] = seq;
+    pendingSocialRequestsRef.current.set(key, (pendingSocialRequestsRef.current.get(key) || 0) + 1);
+    return seq;
+  };
+
+  const endPendingSocial = (key: string) => {
+    const remaining = (pendingSocialRequestsRef.current.get(key) || 1) - 1;
+    if (remaining <= 0) {
+      pendingSocialRequestsRef.current.delete(key);
+    } else {
+      pendingSocialRequestsRef.current.set(key, remaining);
+    }
+  };
+
   const handleToggleBookmark = async (item: MediaFile, e: React.MouseEvent) => {
     e.stopPropagation();
+    const key = `bookmark:${item.id}`;
+    const seq = beginPendingSocial(key);
+    const wasBookmarked = bookmarkedMediaIds.has(item.id);
+    const prevCount = savesCounts[item.id] ?? item.savesCount ?? 0;
+    const optimisticSaved = !wasBookmarked;
+    const optimisticCount = optimisticSaved ? prevCount + 1 : Math.max(0, prevCount - 1);
+
+    setBookmarkedMediaIds((prev) => {
+      const next = new Set(prev);
+      if (optimisticSaved) {
+        next.add(item.id);
+      } else {
+        next.delete(item.id);
+      }
+      return next;
+    });
+    setSavesCounts((prev) => ({
+      ...prev,
+      [item.id]: optimisticCount
+    }));
+    onMediaPatched?.(item.id, { savesCount: optimisticCount });
+
     try {
       const res = await api.toggleBookmark(item.id, user?.email || user?.id);
+      if (socialSeqRef.current[key] !== seq) return;
       if (res.success) {
+        const finalSaved = res.isBookmarked ?? optimisticSaved;
+        const finalCount = typeof res.savesCount === 'number' ? res.savesCount : optimisticCount;
         setBookmarkedMediaIds((prev) => {
           const next = new Set(prev);
-          if (res.isBookmarked) {
+          if (finalSaved) {
             next.add(item.id);
           } else {
             next.delete(item.id);
           }
           return next;
         });
-        if (res.savesCount !== undefined) {
-          setSavesCounts((prev) => ({
-            ...prev,
-            [item.id]: res.savesCount
-          }));
-        }
-        fetchCreators(true);
-        onRefresh?.(false, true);
-        showToast('success', res.isBookmarked ? 'Saved to Bookmarks' : 'Removed from Bookmarks', res.isBookmarked ? 'Video saved to your collection.' : 'Video removed.');
+        setSavesCounts((prev) => ({
+          ...prev,
+          [item.id]: finalCount
+        }));
+        onMediaPatched?.(item.id, { savesCount: finalCount });
+        showToast('success', finalSaved ? 'Saved to Bookmarks' : 'Removed from Bookmarks', finalSaved ? 'Video saved to your collection.' : 'Video removed.');
+      } else {
+        throw new Error(res.error || 'Could not toggle bookmark');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Could not toggle bookmark');
+      if (socialSeqRef.current[key] === seq) {
+        setBookmarkedMediaIds((prev) => {
+          const next = new Set(prev);
+          if (wasBookmarked) {
+            next.add(item.id);
+          } else {
+            next.delete(item.id);
+          }
+          return next;
+        });
+        setSavesCounts((prev) => ({
+          ...prev,
+          [item.id]: prevCount
+        }));
+        onMediaPatched?.(item.id, { savesCount: prevCount });
+        showToast('error', 'Error', err?.message || 'Could not toggle bookmark');
+      }
+    } finally {
+      endPendingSocial(key);
     }
   };
 
   const handleToggleFollowCreator = async (creatorId: string, creatorName: string, e?: React.MouseEvent, creatorEmail?: string) => {
     if (e) e.stopPropagation();
+    const key = `follow:${creatorId}`;
+    const seq = beginPendingSocial(key);
     const isCurrentlyFollowing = followingUserIds.has(creatorId) || (creatorEmail ? followingUserIds.has(creatorEmail) : false);
+    const nextFollowing = !isCurrentlyFollowing;
+    const prevFollowers = creatorsList.find(
+      (c) => c.id === creatorId || (creatorEmail && c.email === creatorEmail)
+    )?.followersCount;
+
     setFollowingUserIds((prev) => {
       const next = new Set(prev);
       if (isCurrentlyFollowing) {
@@ -567,21 +645,32 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
       return next;
     });
 
-    // Update local creator follower count
-    setCreatorsList((prev) =>
-      prev.map((c) => {
-        if (c.id === creatorId || (creatorEmail && c.email === creatorEmail)) {
-          return {
-            ...c,
-            followersCount: isCurrentlyFollowing ? Math.max(0, c.followersCount - 1) : c.followersCount + 1
-          };
-        }
-        return c;
-      })
-    );
+    const applyCreatorFollowerCount = (deltaOrExact: { exact?: number; delta?: number }) => {
+      setCreatorsList((prev) =>
+        prev.map((c) => {
+          if (c.id === creatorId || (creatorEmail && c.email === creatorEmail)) {
+            const count = typeof deltaOrExact.exact === 'number'
+              ? deltaOrExact.exact
+              : Math.max(0, (c.followersCount || 0) + (deltaOrExact.delta || 0));
+            return { ...c, followersCount: count };
+          }
+          return c;
+        })
+      );
+      setSelectedCreatorDetail((prev) => {
+        if (!prev || (prev.id !== creatorId && !(creatorEmail && prev.email === creatorEmail))) return prev;
+        const count = typeof deltaOrExact.exact === 'number'
+          ? deltaOrExact.exact
+          : Math.max(0, (prev.followersCount || 0) + (deltaOrExact.delta || 0));
+        return { ...prev, followersCount: count };
+      });
+    };
+
+    applyCreatorFollowerCount({ delta: nextFollowing ? 1 : -1 });
 
     try {
       const res = await api.toggleFollow(creatorId, creatorName, user?.id || user?.email || 'anon_user', user?.name || 'Masti Viewer');
+      if (socialSeqRef.current[key] !== seq) return;
       if (res.success && res.data) {
         setFollowingUserIds((prev) => {
           const next = new Set(prev);
@@ -596,36 +685,74 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
           return next;
         });
         if (typeof res.data.followersCount === 'number') {
-          setCreatorsList((prev) =>
-            prev.map((c) => (c.id === creatorId || (creatorEmail && c.email === creatorEmail) ? { ...c, followersCount: res.data.followersCount } : c))
-          );
-          setSelectedCreatorDetail((prev) =>
-            prev && (prev.id === creatorId || (creatorEmail && prev.email === creatorEmail))
-              ? { ...prev, followersCount: res.data.followersCount }
-              : prev
-          );
+          applyCreatorFollowerCount({ exact: res.data.followersCount });
         }
-        fetchCreators(true);
-        onRefresh?.(false, true);
         showToast(
           'success',
           res.data.isFollowing ? `Following ${creatorName}` : `Unfollowed ${creatorName}`,
           res.data.isFollowing ? 'Creator added to your following list' : 'Creator removed from following'
         );
+      } else {
+        throw new Error(res.error || 'Could not update follow status');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Could not update follow status');
+      if (socialSeqRef.current[key] === seq) {
+        setFollowingUserIds((prev) => {
+          const next = new Set(prev);
+          if (isCurrentlyFollowing) {
+            next.add(creatorId);
+            if (creatorEmail) next.add(creatorEmail);
+          } else {
+            next.delete(creatorId);
+            if (creatorEmail) next.delete(creatorEmail);
+          }
+          return next;
+        });
+        if (typeof prevFollowers === 'number') {
+          applyCreatorFollowerCount({ exact: prevFollowers });
+        } else {
+          applyCreatorFollowerCount({ delta: nextFollowing ? -1 : 1 });
+        }
+        showToast('error', 'Error', err?.message || 'Could not update follow status');
+      }
+    } finally {
+      endPendingSocial(key);
     }
   };
 
   const handleToggleLike = async (item: MediaFile, e: React.MouseEvent) => {
     e.stopPropagation();
+    const key = `like:${item.id}`;
+    const seq = beginPendingSocial(key);
+    const wasLiked = likedMediaIds.has(item.id);
+    const prevCount = likesCounts[item.id] ?? item.likesCount ?? 0;
+    const optimisticLiked = !wasLiked;
+    const optimisticCount = optimisticLiked ? prevCount + 1 : Math.max(0, prevCount - 1);
+
+    setLikedMediaIds((prev) => {
+      const next = new Set(prev);
+      if (optimisticLiked) {
+        next.add(item.id);
+      } else {
+        next.delete(item.id);
+      }
+      return next;
+    });
+    setLikesCounts((prev) => ({
+      ...prev,
+      [item.id]: optimisticCount
+    }));
+    onMediaPatched?.(item.id, { likesCount: optimisticCount });
+
     try {
       const res = await api.toggleLike(item.id, user?.id || user?.email, user?.name);
+      if (socialSeqRef.current[key] !== seq) return;
       if (res.success && res.data) {
+        const finalLiked = Boolean(res.data.isLiked);
+        const finalCount = typeof res.data.likesCount === 'number' ? res.data.likesCount : optimisticCount;
         setLikedMediaIds((prev) => {
           const next = new Set(prev);
-          if (res.data.isLiked) {
+          if (finalLiked) {
             next.add(item.id);
           } else {
             next.delete(item.id);
@@ -634,36 +761,74 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
         });
         setLikesCounts((prev) => ({
           ...prev,
-          [item.id]: res.data.likesCount
+          [item.id]: finalCount
         }));
-        fetchCreators(true);
-        onRefresh?.(false, true);
-        showToast('info', res.data.isLiked ? 'Liked' : 'Unliked', res.data.isLiked ? 'Saved to your likes' : 'Like removed');
+        onMediaPatched?.(item.id, { likesCount: finalCount });
+        showToast('info', finalLiked ? 'Liked' : 'Unliked', finalLiked ? 'Saved to your likes' : 'Like removed');
+      } else {
+        throw new Error(res.error || 'Could not update like');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Could not update like');
+      if (socialSeqRef.current[key] === seq) {
+        setLikedMediaIds((prev) => {
+          const next = new Set(prev);
+          if (wasLiked) {
+            next.add(item.id);
+          } else {
+            next.delete(item.id);
+          }
+          return next;
+        });
+        setLikesCounts((prev) => ({
+          ...prev,
+          [item.id]: prevCount
+        }));
+        onMediaPatched?.(item.id, { likesCount: prevCount });
+        showToast('error', 'Error', err?.message || 'Could not update like');
+      }
+    } finally {
+      endPendingSocial(key);
     }
   };
 
   const handleShareMedia = async (item: MediaFile, e: React.MouseEvent) => {
     e.stopPropagation();
+    const key = `share:${item.id}`;
+    const seq = beginPendingSocial(key);
     const url = window.location.origin + resolveMediaUrl(item.fileUrl);
+    const prevCount = sharesCounts[item.id] ?? item.sharesCount ?? 0;
+    const optimisticCount = prevCount + 1;
+
+    setSharesCounts((prev) => ({
+      ...prev,
+      [item.id]: optimisticCount
+    }));
+    onMediaPatched?.(item.id, { sharesCount: optimisticCount });
+
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(url).catch(() => {});
+    }
+    showToast('success', 'Link Copied & Share Saved', 'Media link copied to clipboard and recorded in Masti Bash.');
+
     try {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(url);
-      }
       const res = await api.recordShare(item.id, 'clipboard', url, user?.id || user?.email);
-      if (res.success && res.data) {
+      if (socialSeqRef.current[key] === seq && res.success && res.data && typeof res.data.totalShares === 'number') {
         setSharesCounts((prev) => ({
           ...prev,
           [item.id]: res.data.totalShares
         }));
+        onMediaPatched?.(item.id, { sharesCount: res.data.totalShares });
       }
-      fetchCreators();
-      onRefresh?.(false, true);
-      showToast('success', 'Link Copied & Share Saved', 'Media link copied to clipboard and recorded in Masti Bash.');
-    } catch (err: any) {
-      showToast('info', 'Link Copied', url);
+    } catch {
+      if (socialSeqRef.current[key] === seq) {
+        setSharesCounts((prev) => ({
+          ...prev,
+          [item.id]: prevCount
+        }));
+        onMediaPatched?.(item.id, { sharesCount: prevCount });
+      }
+    } finally {
+      endPendingSocial(key);
     }
   };
 
@@ -2981,8 +3146,7 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
               ...prev,
               [mediaId]: count
             }));
-            fetchCreators();
-            onRefresh?.(false, true);
+            onMediaPatched?.(mediaId, { commentsCount: count });
           }}
         />
       )}

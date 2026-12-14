@@ -125,6 +125,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [sharesCount, setSharesCount] = useState(media?.sharesCount || 0);
   const [viewsCount, setViewsCount] = useState(media?.viewsCount || 0);
   const recordedViewIdsRef = useRef<Set<string>>(new Set());
+  const socialActionSeqRef = useRef<Record<string, number>>({});
   const watchTrackerRef = useRef<{
     mediaId: string;
     viewerId?: string;
@@ -794,34 +795,78 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const handleToggleLike = async () => {
     if (!media) return;
     const targetId = media.id;
+    const key = `like:${targetId}`;
+    const seq = (socialActionSeqRef.current[key] || 0) + 1;
+    socialActionSeqRef.current[key] = seq;
+
+    const prevLiked = isLiked;
+    const prevLikesCount = likesCount;
+    const optimisticLiked = !prevLiked;
+    const optimisticLikesCount = optimisticLiked ? prevLikesCount + 1 : Math.max(0, prevLikesCount - 1);
+
+    setIsLiked(optimisticLiked);
+    setLikesCount(optimisticLikesCount);
+    updateMediaAndNotify(targetId, { likesCount: optimisticLikesCount });
+
     try {
       const res = await api.toggleLike(targetId, user?.id, user?.name);
+      if (socialActionSeqRef.current[key] !== seq) return;
       if (res.success && res.data) {
-        setIsLiked(res.data.isLiked);
-        setLikesCount(res.data.likesCount);
-        updateMediaAndNotify(targetId, { likesCount: res.data.likesCount });
-        showToast('info', res.data.isLiked ? 'Liked' : 'Unliked', res.data.isLiked ? 'Saved to your favorites' : 'Like removed');
+        const finalLiked = Boolean(res.data.isLiked);
+        const finalLikesCount = typeof res.data.likesCount === 'number' ? res.data.likesCount : optimisticLikesCount;
+        setIsLiked(finalLiked);
+        setLikesCount(finalLikesCount);
+        updateMediaAndNotify(targetId, { likesCount: finalLikesCount });
+        showToast('info', finalLiked ? 'Liked' : 'Unliked', finalLiked ? 'Saved to your favorites' : 'Like removed');
+      } else {
+        throw new Error(res.error || 'Could not toggle like');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Could not toggle like');
+      if (socialActionSeqRef.current[key] === seq) {
+        setIsLiked(prevLiked);
+        setLikesCount(prevLikesCount);
+        updateMediaAndNotify(targetId, { likesCount: prevLikesCount });
+        showToast('error', 'Error', err?.message || 'Could not toggle like');
+      }
     }
   };
 
   const handleToggleBookmark = async () => {
     if (!media) return;
     const targetId = media.id;
+    const key = `bookmark:${targetId}`;
+    const seq = (socialActionSeqRef.current[key] || 0) + 1;
+    socialActionSeqRef.current[key] = seq;
+
+    const prevSaved = isBookmarked;
+    const prevSavesCount = bookmarksCount;
+    const optimisticSaved = !prevSaved;
+    const optimisticSavesCount = optimisticSaved ? prevSavesCount + 1 : Math.max(0, prevSavesCount - 1);
+
+    setIsBookmarked(optimisticSaved);
+    setBookmarksCount(optimisticSavesCount);
+    updateMediaAndNotify(targetId, { savesCount: optimisticSavesCount });
+
     try {
       const res = await api.toggleBookmark(targetId, user?.email || user?.id);
+      if (socialActionSeqRef.current[key] !== seq) return;
       if (res.success) {
-        const nextSaved = res.isBookmarked ?? !isBookmarked;
-        const nextSavesCount = res.savesCount ?? (nextSaved ? bookmarksCount + 1 : Math.max(0, bookmarksCount - 1));
+        const nextSaved = res.isBookmarked ?? optimisticSaved;
+        const nextSavesCount = typeof res.savesCount === 'number' ? res.savesCount : optimisticSavesCount;
         setIsBookmarked(nextSaved);
         setBookmarksCount(nextSavesCount);
         updateMediaAndNotify(targetId, { savesCount: nextSavesCount });
         showToast('success', nextSaved ? 'Saved to Bookmarks' : 'Removed from Bookmarks', nextSaved ? 'Video saved to your collection.' : 'Video removed from saved collection.');
+      } else {
+        throw new Error(res.error || 'Could not toggle bookmark');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Could not toggle bookmark');
+      if (socialActionSeqRef.current[key] === seq) {
+        setIsBookmarked(prevSaved);
+        setBookmarksCount(prevSavesCount);
+        updateMediaAndNotify(targetId, { savesCount: prevSavesCount });
+        showToast('error', 'Error', err?.message || 'Could not toggle bookmark');
+      }
     }
   };
 
@@ -831,13 +876,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     const targetId = creatorProfile?.id || media.userId || 'usr_creator';
     const targetName = creatorProfile?.name || media.userId || 'Creator';
-    const nextState = !isFollowing;
+    const key = `follow:${targetId}`;
+    const seq = (socialActionSeqRef.current[key] || 0) + 1;
+    socialActionSeqRef.current[key] = seq;
+
+    const prevFollowing = isFollowing;
+    const prevFollowers = followersCount;
+    const nextState = !prevFollowing;
+    const nextFollowers = nextState ? prevFollowers + 1 : Math.max(0, prevFollowers - 1);
 
     setIsFollowing(nextState);
-    setFollowersCount((prev) => (nextState ? prev + 1 : Math.max(0, prev - 1)));
+    setFollowersCount(nextFollowers);
+    setCreatorProfile(prev => prev ? { ...prev, followersCount: nextFollowers } : prev);
 
     try {
       const res = await api.toggleFollow(targetId, targetName, user?.id || user?.email || 'anon_user', user?.name || 'Masti Viewer');
+      if (socialActionSeqRef.current[key] !== seq) return;
       if (res.success && res.data) {
         setIsFollowing(res.data.isFollowing);
         if (res.data.followersCount !== undefined) {
@@ -849,28 +903,49 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           res.data.isFollowing ? `Following ${targetName}` : `Unfollowed ${targetName}`,
           res.data.isFollowing ? 'You will now receive updates on new videos from this creator.' : 'Removed from your following list.'
         );
+      } else {
+        throw new Error(res.error || 'Could not update follow state');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Could not update follow state');
+      if (socialActionSeqRef.current[key] === seq) {
+        setIsFollowing(prevFollowing);
+        setFollowersCount(prevFollowers);
+        setCreatorProfile(prev => prev ? { ...prev, followersCount: prevFollowers } : prev);
+        showToast('error', 'Error', err?.message || 'Could not update follow state');
+      }
     }
   };
 
   const handleShareVideo = async () => {
     if (!media) return;
     const targetId = media.id;
+    const key = `share:${targetId}`;
+    const seq = (socialActionSeqRef.current[key] || 0) + 1;
+    socialActionSeqRef.current[key] = seq;
+
     const url = window.location.origin + resolveMediaUrl(media.fileUrl);
+    const prevShares = sharesCount;
+    const optimisticShares = prevShares + 1;
+
+    setSharesCount(optimisticShares);
+    updateMediaAndNotify(targetId, { sharesCount: optimisticShares });
+
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(url).catch(() => {});
+    }
+    showToast('success', 'Link Copied & Share Saved', 'Video streaming URL copied to clipboard.');
+
     try {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(url);
-      }
       const res = await api.recordShare(targetId, 'clipboard', url, user?.id);
-      if (res.success && res.data) {
+      if (socialActionSeqRef.current[key] === seq && res.success && res.data && typeof res.data.totalShares === 'number') {
         setSharesCount(res.data.totalShares);
         updateMediaAndNotify(targetId, { sharesCount: res.data.totalShares });
       }
-      showToast('success', 'Link Copied & Share Saved', 'Video streaming URL copied to clipboard.');
-    } catch (err: any) {
-      showToast('info', 'Link Copied', url);
+    } catch {
+      if (socialActionSeqRef.current[key] === seq) {
+        setSharesCount(prevShares);
+        updateMediaAndNotify(targetId, { sharesCount: prevShares });
+      }
     }
   };
 

@@ -50,48 +50,97 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
 
   const handlePostComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!media || !newComment.trim()) return;
+    const text = newComment.trim();
+    if (!media || !text) return;
 
-    setSubmitting(true);
+    const targetMediaId = media.id;
+    const tempId = `temp_cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticComment: Comment = {
+      id: tempId,
+      mediaId: targetMediaId,
+      userId: user?.id || 'usr_anonymous',
+      userName: user?.name || 'Anonymous User',
+      userAvatar: user?.avatarUrl,
+      text,
+      createdAt: new Date().toISOString(),
+      likesCount: 0,
+    };
+
+    setNewComment('');
+    setComments((prev) => {
+      const next = [optimisticComment, ...prev];
+      if (onCommentsUpdated) {
+        onCommentsUpdated(targetMediaId, next.length);
+      }
+      return next;
+    });
+
     try {
       const res = await api.addComment(
-        media.id,
-        newComment.trim(),
+        targetMediaId,
+        text,
         user?.id,
         user?.name || 'Anonymous User',
         user?.avatarUrl
       );
 
       if (res.success && res.data) {
-        const updated = [res.data, ...comments];
-        setComments(updated);
-        setNewComment('');
+        setComments((prev) => prev.map((c) => (c.id === tempId ? res.data : c)));
         showToast('success', 'Comment Added', 'Your comment has been saved to Masti Bash permanently.');
-        if (onCommentsUpdated) {
-          onCommentsUpdated(media.id, updated.length);
-        }
       } else {
-        showToast('error', 'Failed to post', res.error || 'Could not save comment');
+        throw new Error(res.error || 'Could not save comment');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Failed to submit comment');
-    } finally {
-      setSubmitting(false);
+      setComments((prev) => {
+        const rolledBack = prev.filter((c) => c.id !== tempId);
+        if (onCommentsUpdated) {
+          onCommentsUpdated(targetMediaId, rolledBack.length);
+        }
+        return rolledBack;
+      });
+      setNewComment((prev) => prev || text);
+      showToast('error', 'Failed to post', err?.message || 'Failed to submit comment');
     }
   };
 
   const handleDeleteComment = async (commentId: string) => {
+    if (commentId.startsWith('temp_cmt_')) return;
+    const targetMediaId = media?.id;
+    let removedComment: Comment | undefined;
+    let removedIndex = -1;
+
+    setComments((prev) => {
+      removedIndex = prev.findIndex((c) => c.id === commentId);
+      if (removedIndex === -1) return prev;
+      removedComment = prev[removedIndex];
+      const filtered = prev.filter((c) => c.id !== commentId);
+      if (targetMediaId && onCommentsUpdated) {
+        onCommentsUpdated(targetMediaId, filtered.length);
+      }
+      return filtered;
+    });
+
     try {
       const res = await api.deleteComment(commentId, user?.id);
       if (res.success) {
-        const filtered = comments.filter(c => c.id !== commentId);
-        setComments(filtered);
         showToast('info', 'Comment Deleted', 'Comment removed from database.');
-        if (media && onCommentsUpdated) {
-          onCommentsUpdated(media.id, filtered.length);
-        }
+      } else {
+        throw new Error(res.error || 'Could not delete comment');
       }
     } catch (err: any) {
+      if (removedComment) {
+        const restored = removedComment;
+        const insertAt = Math.max(0, removedIndex);
+        setComments((prev) => {
+          if (prev.some((c) => c.id === restored.id)) return prev;
+          const next = [...prev];
+          next.splice(Math.min(insertAt, next.length), 0, restored);
+          if (targetMediaId && onCommentsUpdated) {
+            onCommentsUpdated(targetMediaId, next.length);
+          }
+          return next;
+        });
+      }
       showToast('error', 'Error', err?.message || 'Could not delete comment');
     }
   };

@@ -88,6 +88,7 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   const [following, setFollowing] = useState<Follow[]>([]);
   const [allUsersList, setAllUsersList] = useState<any[]>([]);
   const [loadingFollowers, setLoadingFollowers] = useState(false);
+  const followSeqRef = useRef<Record<string, number>>({});
 
   // Notifications State
   const [notifications, setNotifications] = useState<Notification[]>([]);
@@ -189,6 +190,10 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadCreatorsAndFollowData(true);
       loadNotifications(true);
+      loadChatThreads();
+      if (selectedRecipientId) {
+        loadConversation(selectedRecipientId, true);
+      }
     };
     const handleFocus = () => silentPoll();
     const handleVisibility = () => {
@@ -210,7 +215,7 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
         document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
-  }, [isOpen, user?.id, user?.email, isAdmin, defaultRecipientId]);
+  }, [isOpen, user?.id, user?.email, isAdmin, defaultRecipientId, selectedRecipientId]);
 
   const loadSupportTickets = async () => {
     setLoadingTickets(true);
@@ -229,15 +234,23 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   const handleClearAllNotifications = async () => {
     const targetUserId = user?.id || user?.email;
     if (!targetUserId) return;
+    const prevNotifs = notifications;
+    const prevAllSaved = allSavedNotifications;
+    const prevUnread = unreadNotifCount;
+
+    setNotifications([]);
+    setAllSavedNotifications(prev =>
+      prev.filter(n => n.ownerId !== targetUserId && n.userId !== targetUserId)
+    );
+    setUnreadNotifCount(0);
+
     try {
       await api.clearNotifications(targetUserId);
-      setNotifications([]);
-      setAllSavedNotifications(prev =>
-        prev.filter(n => n.ownerId !== targetUserId && n.userId !== targetUserId)
-      );
-      setUnreadNotifCount(0);
       showToast('success', 'Cleared', 'All notifications deleted successfully.');
     } catch (err: any) {
+      setNotifications(prevNotifs);
+      setAllSavedNotifications(prevAllSaved);
+      setUnreadNotifCount(prevUnread);
       showToast('error', 'Error', err?.message || 'Failed to clear notifications');
     }
   };
@@ -246,22 +259,31 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     e.stopPropagation();
     const targetUserId = notif.ownerId || notif.userId || user?.id || user?.email;
     if (!targetUserId) return;
+
+    const prevNotifs = notifications;
+    const prevAllSaved = allSavedNotifications;
+    const prevUnread = unreadNotifCount;
+
+    setNotifications(prev => prev.filter(n => n.id !== notif.id));
+    setAllSavedNotifications(prev => prev.filter(n => n.id !== notif.id));
+    if (!notif.isRead) {
+      setUnreadNotifCount(c => Math.max(0, c - 1));
+    }
+
     try {
       const res = await api.deleteNotification(targetUserId, notif.id);
       if (res?.success) {
-        setNotifications(prev => {
-          const target = prev.find(n => n.id === notif.id);
-          if (target && !target.isRead) {
-            setUnreadNotifCount(c => Math.max(0, c - 1));
-          }
-          return prev.filter(n => n.id !== notif.id);
-        });
-        setAllSavedNotifications(prev => prev.filter(n => n.id !== notif.id));
         showToast('success', 'Deleted', 'Notification permanently deleted.');
       } else {
+        setNotifications(prevNotifs);
+        setAllSavedNotifications(prevAllSaved);
+        setUnreadNotifCount(prevUnread);
         showToast('error', 'Error', res?.error || 'Failed to delete notification');
       }
     } catch (err: any) {
+      setNotifications(prevNotifs);
+      setAllSavedNotifications(prevAllSaved);
+      setUnreadNotifCount(prevUnread);
       showToast('error', 'Error', err?.message || 'Failed to delete notification');
     }
   };
@@ -368,11 +390,23 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   };
 
   const handleMarkNotificationRead = async (notifId: string) => {
+    const wasUnread = notifications.some(n => n.id === notifId && !n.isRead);
+    if (!wasUnread) return;
+
+    const prevNotifs = notifications;
+    const prevAllSaved = allSavedNotifications;
+    const prevUnread = unreadNotifCount;
+
+    setNotifications(prev => prev.map(n => n.id === notifId ? { ...n, isRead: true } : n));
+    setAllSavedNotifications(prev => prev.map(n => n.id === notifId ? { ...n, isRead: true } : n));
+    setUnreadNotifCount(prev => Math.max(0, prev - 1));
+
     try {
       await api.markNotificationRead(notifId);
-      setNotifications(prev => prev.map(n => n.id === notifId ? { ...n, isRead: true } : n));
-      setUnreadNotifCount(prev => Math.max(0, prev - 1));
     } catch (err) {
+      setNotifications(prevNotifs);
+      setAllSavedNotifications(prevAllSaved);
+      setUnreadNotifCount(prevUnread);
       console.error(err);
     }
   };
@@ -380,12 +414,19 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   const handleMarkAllRead = async () => {
     const targetUserId = user?.id || user?.email;
     if (!targetUserId) return;
+
+    const prevNotifs = notifications;
+    const prevUnread = unreadNotifCount;
+
+    setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+    setUnreadNotifCount(0);
+
     try {
       await api.markAllNotificationsRead(targetUserId);
-      setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
-      setUnreadNotifCount(0);
       showToast('success', 'All Read', 'All notifications marked as read.');
     } catch (err: any) {
+      setNotifications(prevNotifs);
+      setUnreadNotifCount(prevUnread);
       showToast('error', 'Error', err?.message);
     }
   };
@@ -477,20 +518,26 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     }
   };
 
-  const loadConversation = async (contactId: string) => {
+  const loadConversation = async (contactId: string, silent = false) => {
     if (!user?.id || !contactId) return;
-    setLoadingChat(true);
+    if (!silent) setLoadingChat(true);
     try {
       const res = await api.getChatConversation(user.id, contactId);
       if (res.success && Array.isArray(res.data)) {
-        setMessages(res.data);
-      } else {
+        setMessages((prev) => {
+          const pendingTemps = prev.filter((m) => String(m.id).startsWith('temp_msg_'));
+          if (pendingTemps.length === 0) return res.data;
+          const serverIds = new Set(res.data.map((m: ChatMessage) => m.id));
+          const remainingTemps = pendingTemps.filter((t) => !serverIds.has(t.id));
+          return [...res.data, ...remainingTemps];
+        });
+      } else if (!silent) {
         setMessages([]);
       }
     } catch (err: any) {
       console.warn('Failed to load conversation:', err?.message);
     } finally {
-      setLoadingChat(false);
+      if (!silent) setLoadingChat(false);
     }
   };
 
@@ -511,7 +558,39 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
     const targetId = selectedRecipientId || 'usr_masti_cinema';
     const targetName = selectedRecipientName || 'Masti Cinema Official';
 
-    setNewMessage('');
+    const tempId = `temp_msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticMsg: ChatMessage = {
+      id: tempId,
+      senderId,
+      senderName,
+      receiverId: targetId,
+      receiverName: targetName,
+      message: msgText,
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (!textToSend) setNewMessage('');
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setThreads((prev) => {
+      const existing = prev.find((t) => t.contactId === targetId);
+      if (!existing) {
+        return [
+          {
+            contactId: targetId,
+            contactName: targetName,
+            contactAvatar: selectedRecipientAvatar || '',
+            lastMessage: optimisticMsg,
+            unreadCount: 0,
+          },
+          ...prev,
+        ];
+      }
+      return [
+        { ...existing, lastMessage: optimisticMsg },
+        ...prev.filter((t) => t.contactId !== targetId),
+      ];
+    });
 
     try {
       const res = await api.sendChatMessage({
@@ -523,12 +602,16 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
       });
 
       if (res.success && res.data) {
-        setMessages((prev) => [...prev, res.data]);
+        setMessages((prev) => prev.map((m) => (m.id === tempId ? res.data : m)));
         loadChatThreads();
       } else {
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        if (!textToSend) setNewMessage(msgText);
         showToast('error', 'Error', res.error || 'Failed to send message');
       }
     } catch (err: any) {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      if (!textToSend) setNewMessage(msgText);
       showToast('error', 'Error', err?.message || 'Network error');
     }
   };
@@ -536,15 +619,86 @@ export const SocialChatModal: React.FC<SocialChatModalProps> = ({
   const handleToggleFollow = async (targetUserId: string, targetUserName: string) => {
     const followerId = user?.id || 'usr_guest_' + Math.random().toString(36).slice(2, 7);
     const followerName = user?.name || 'Masti Fan';
+    const seq = (followSeqRef.current[targetUserId] || 0) + 1;
+    followSeqRef.current[targetUserId] = seq;
+
+    const prevFollowingList = following;
+    const prevUsersList = allUsersList;
+    const wasFollowed = following.some((f) => f.followingId === targetUserId);
+    const nextFollowed = !wasFollowed;
+
+    if (nextFollowed) {
+      const optimisticEdge: Follow = {
+        id: `temp_fol_${targetUserId}_${seq}`,
+        followerId,
+        followerName,
+        followingId: targetUserId,
+        followingName: targetUserName,
+        createdAt: new Date().toISOString(),
+      };
+      setFollowing((prev) => (prev.some((f) => f.followingId === targetUserId) ? prev : [optimisticEdge, ...prev]));
+    } else {
+      setFollowing((prev) => prev.filter((f) => f.followingId !== targetUserId));
+    }
+
+    setAllUsersList((prev) =>
+      prev.map((u) =>
+        u.id === targetUserId
+          ? { ...u, followersCount: nextFollowed ? (u.followersCount || 0) + 1 : Math.max(0, (u.followersCount || 0) - 1) }
+          : u
+      )
+    );
 
     try {
       const res = await api.toggleFollow(targetUserId, targetUserName, followerId, followerName);
-      if (res.success) {
-        showToast('success', res.data.isFollowing ? 'Followed Creator!' : 'Unfollowed', `${targetUserName} is now in your creator circle.`);
-        loadCreatorsAndFollowData();
+      if (followSeqRef.current[targetUserId] !== seq) return;
+      if (res.success && res.data) {
+        const finalFollowed = Boolean(res.data.isFollowing);
+        if (finalFollowed) {
+          const resolvedId = res.data.followingId || targetUserId;
+          setFollowing((prev) => {
+            const exists = prev.some((f) => f.followingId === targetUserId || f.followingId === resolvedId);
+            if (exists) {
+              return prev.map((f) =>
+                f.followingId === targetUserId ? { ...f, followingId: resolvedId, id: res.data.followId || f.id } : f
+              );
+            }
+            return [
+              {
+                id: res.data.followId || `fol_${resolvedId}`,
+                followerId,
+                followerName,
+                followingId: resolvedId,
+                followingName: targetUserName,
+                createdAt: new Date().toISOString(),
+              },
+              ...prev,
+            ];
+          });
+        } else {
+          setFollowing((prev) => prev.filter((f) => f.followingId !== targetUserId && f.followingId !== res.data.followingId));
+        }
+
+        if (typeof res.data.followersCount === 'number') {
+          setAllUsersList((prev) =>
+            prev.map((u) => (u.id === targetUserId ? { ...u, followersCount: res.data.followersCount } : u))
+          );
+        }
+
+        showToast(
+          'success',
+          finalFollowed ? 'Followed Creator!' : 'Unfollowed',
+          finalFollowed ? `${targetUserName} is now in your creator circle.` : `Removed ${targetUserName} from your creator circle.`
+        );
+      } else {
+        throw new Error(res.error || 'Failed to update follow');
       }
     } catch (err: any) {
-      showToast('error', 'Error', err?.message || 'Failed to update follow');
+      if (followSeqRef.current[targetUserId] === seq) {
+        setFollowing(prevFollowingList);
+        setAllUsersList(prevUsersList);
+        showToast('error', 'Error', err?.message || 'Failed to update follow');
+      }
     }
   };
 
