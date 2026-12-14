@@ -6,10 +6,24 @@ import { AuthenticatedRequest, authenticate, requireAdmin, getJwtSecret } from '
 
 const router = Router();
 
+function buildUploadCountByCanonicalUser(): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const m of db.getAllMedia({ sort: 'none' })) {
+    const canon = m.userId
+      ? db.resolveCanonicalUserId(m.userId)
+      : (m.userEmail ? db.resolveCanonicalUserId(m.userEmail) : '');
+    if (canon) {
+      counts.set(canon, (counts.get(canon) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
 // Get Admin Overview & System Stats
 router.get('/overview', authenticate, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   try {
     const stats = db.getStats();
+    const uploadCounts = buildUploadCountByCanonicalUser();
     const users = db.getUsers().map(u => ({
       id: u.id,
       name: u.name,
@@ -18,7 +32,7 @@ router.get('/overview', authenticate, requireAdmin, (_req: AuthenticatedRequest,
       role: u.role,
       avatarUrl: (u as any).avatarUrl,
       createdAt: u.createdAt,
-      totalUploads: db.getAllMedia({ userId: u.id }).length,
+      totalUploads: uploadCounts.get(u.id) || 0,
       isVerified: Boolean(u.isVerified),
       monetization: db.getMonetizationData(u.id)
     }));
@@ -41,6 +55,7 @@ router.get('/overview', authenticate, requireAdmin, (_req: AuthenticatedRequest,
 // List all registered users
 router.get('/users', authenticate, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   try {
+    const uploadCounts = buildUploadCountByCanonicalUser();
     const users = db.getUsers().map(u => ({
       id: u.id,
       name: u.name,
@@ -49,7 +64,7 @@ router.get('/users', authenticate, requireAdmin, (_req: AuthenticatedRequest, re
       role: u.role,
       avatarUrl: (u as any).avatarUrl,
       createdAt: u.createdAt,
-      totalUploads: db.getAllMedia({ userId: u.id }).length,
+      totalUploads: uploadCounts.get(u.id) || 0,
       isVerified: Boolean(u.isVerified),
       monetization: db.getMonetizationData(u.id)
     }));

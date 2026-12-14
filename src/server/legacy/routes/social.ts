@@ -504,14 +504,16 @@ router.post(['/comment', '/comments'], authenticate, (req: AuthenticatedRequest,
     }
 
     const comment = db.addComment(mediaId, userId, userName, commentText, userAvatar);
-    const allComments = db.getComments(mediaId);
+    const commentsCount = typeof media.commentsCount === 'number'
+      ? media.commentsCount
+      : db.getComments(mediaId).length;
 
     const presented = db.presentComment(comment);
     return res.status(201).json({
       success: true,
       comment: presented,
       data: presented,
-      commentsCount: allComments.length,
+      commentsCount,
       message: 'Comment posted successfully'
     });
   } catch (err: any) {
@@ -550,7 +552,7 @@ const handleCommentLike = (forced?: boolean) => (req: AuthenticatedRequest, res:
     if (!userId || userId === 'usr_anonymous') {
       return res.status(401).json({ success: false, error: 'Sign in to like a comment' });
     }
-    const existing = db.getComments().find((c) => c.id === commentId);
+    const existing = db.getCommentById(commentId);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Comment not found' });
     }
@@ -1069,7 +1071,7 @@ router.get('/notifications', authenticate, (req: AuthenticatedRequest, res: Resp
     }
     const baseUrl = getTrustedBaseUrl(req);
     const notifications = db.getUserNotifications(targetId, baseUrl);
-    const unreadCount = db.getUnreadNotificationsCount(targetId);
+    const unreadCount = notifications.reduce((acc, n) => acc + (n.isRead ? 0 : 1), 0);
     return res.json({
       success: true,
       userId: targetId,
@@ -1092,7 +1094,7 @@ router.get('/notifications/:userId', authenticate, (req: AuthenticatedRequest, r
     }
     const baseUrl = getTrustedBaseUrl(req);
     const notifications = db.getUserNotifications(targetId, baseUrl);
-    const unreadCount = db.getUnreadNotificationsCount(targetId);
+    const unreadCount = notifications.reduce((acc, n) => acc + (n.isRead ? 0 : 1), 0);
 
     return res.json({
       success: true,

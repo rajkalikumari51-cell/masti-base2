@@ -1303,7 +1303,7 @@ router.post('/social/videos/:videoId/comments', authenticate, (req: Authenticate
 const handleVideoCommentLike = (forced?: boolean) => (req: AuthenticatedRequest, res: Response) => {
   try {
     const { commentId } = req.params;
-    const existing = db.getComments().find((c) => c.id === commentId);
+    const existing = db.getCommentById(commentId);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Comment not found' });
     }
@@ -1661,7 +1661,7 @@ router.get('/social/notifications', authenticate, (req: AuthenticatedRequest, re
     const ownerId = resolveNotificationOwnerId(req);
     const baseUrl = getTrustedBaseUrl(req);
     const notifs = db.getUserNotifications(ownerId, baseUrl);
-    const unreadCount = db.getUnreadNotificationsCount(ownerId);
+    const unreadCount = notifs.reduce((acc, n) => acc + (n.isRead ? 0 : 1), 0);
     return res.json({ success: true, userId: ownerId, ownerId, unreadCount, count: notifs.length, data: notifs });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
