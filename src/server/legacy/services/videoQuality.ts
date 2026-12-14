@@ -649,7 +649,7 @@ export async function saveHlsVariantAssets(
   const baseId = String(item?.id || 'media').replace(/[^a-zA-Z0-9._-]/g, '_') || 'media';
   const dirKey = `hls/${baseId}/${quality}`;
 
-  const savedSegmentKeys: string[] = [];
+  const preparedSegments: Array<{ segKey: string; cleanFile: string; bytes: Uint8Array; mime: string }> = [];
   let totalSize = 0;
   let detectedInitSegment: string | undefined = extraMeta?.initSegment;
 
@@ -670,13 +670,19 @@ export async function saveHlsVariantAssets(
       : cleanFile.endsWith('.mp4')
       ? 'video/mp4'
       : 'audio/aac';
-    await saveUploadBuffer(segKey, seg.bytes, mime);
-    savedSegmentKeys.push(segKey);
+    preparedSegments.push({ segKey, cleanFile, bytes: seg.bytes, mime });
     totalSize += seg.bytes.byteLength;
     if (cleanFile === 'init.mp4') {
       detectedInitSegment = segKey;
     }
   }
+
+  const UPLOAD_CONCURRENCY = 6;
+  for (let i = 0; i < preparedSegments.length; i += UPLOAD_CONCURRENCY) {
+    const batch = preparedSegments.slice(i, i + UPLOAD_CONCURRENCY);
+    await Promise.all(batch.map(entry => saveUploadBuffer(entry.segKey, entry.bytes, entry.mime)));
+  }
+  const savedSegmentKeys = preparedSegments.map(entry => entry.segKey);
 
   const playlistKey = `${dirKey}/index.m3u8`;
   await saveUploadBuffer(playlistKey, playlistText, 'application/vnd.apple.mpegurl');

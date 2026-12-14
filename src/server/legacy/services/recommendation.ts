@@ -106,7 +106,7 @@ export function extractVideoTokens(media: Partial<MediaFile>): string[] {
 
 function recencyDecay(isoDate?: string, halfLifeDays: number = 14): number {
   if (!isoDate) return 0.7;
-  const ts = new Date(isoDate).getTime();
+  const ts = Date.parse(isoDate);
   if (!Number.isFinite(ts)) return 0.7;
   const ageDays = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
   return Math.pow(0.5, ageDays / halfLifeDays);
@@ -185,7 +185,7 @@ export function buildUserInterestProfile(params: {
       skipped: false,
       lastWatchedAt: 0,
     };
-    const ts = new Date(w.createdAt || 0).getTime() || Date.now();
+    const ts = (w.createdAt ? Date.parse(w.createdAt) : NaN) || Date.now();
     watchedMap.set(w.mediaId, {
       watchCount: prev.watchCount + 1,
       maxCompletion: Math.max(prev.maxCompletion, completion),
@@ -206,7 +206,7 @@ export function buildUserInterestProfile(params: {
 
   const markSeenIfMissing = (mediaId: string, createdAt?: string) => {
     if (watchedMap.has(mediaId)) return;
-    const ts = new Date(createdAt || 0).getTime() || Date.now();
+    const ts = (createdAt ? Date.parse(createdAt) : NaN) || Date.now();
     watchedMap.set(mediaId, {
       watchCount: 1,
       maxCompletion: 0.75,
