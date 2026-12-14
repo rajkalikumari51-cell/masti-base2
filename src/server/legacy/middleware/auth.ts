@@ -188,9 +188,23 @@ export function signUploadUrlPath(
   return `${prefix}${rawKey}${queryStr ? `?${queryStr}` : ''}${hash ? `#${hash}` : ''}`;
 }
 
+export interface PreVerifiedAuthContext {
+  cloudAuth?: {
+    token: string;
+    authUser: any;
+    role?: 'admin' | 'user';
+  };
+  firebase?: {
+    token: string;
+    payload: any;
+  };
+  roleMap?: Record<string, string> | null;
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: User;
   authMethod?: 'apiKey' | 'bearer';
+  _preVerifiedAuth?: PreVerifiedAuthContext;
 }
 
 export function isCloudAuthToken(token: string): boolean {
@@ -207,11 +221,21 @@ export function isCloudAuthToken(token: string): boolean {
   }
 }
 
-async function resolveCloudAuthUser(token: string): Promise<User | undefined> {
-  const { supabaseAdmin } = await import('@/integrations/supabase/client.server');
-  const { data, error } = await supabaseAdmin.auth.getUser(token);
-  const authUser = data.user;
-  if (error || !authUser?.email || !(authUser.email_confirmed_at || authUser.confirmed_at)) return undefined;
+async function resolveCloudAuthUser(token: string, req?: AuthenticatedRequest): Promise<User | undefined> {
+  const preCloud = req?._preVerifiedAuth?.cloudAuth?.token === token
+    ? req._preVerifiedAuth.cloudAuth
+    : undefined;
+  let authUser = preCloud?.authUser;
+  let supabaseAdmin: any = null;
+
+  if (!authUser) {
+    const mod = await import('@/integrations/supabase/client.server');
+    supabaseAdmin = mod.supabaseAdmin;
+    const { data, error } = await supabaseAdmin.auth.getUser(token);
+    if (error) return undefined;
+    authUser = data.user;
+  }
+  if (!authUser?.email || !(authUser.email_confirmed_at || authUser.confirmed_at)) return undefined;
 
   const displayName = typeof authUser.user_metadata?.name === 'string'
     ? authUser.user_metadata.name
@@ -225,19 +249,30 @@ async function resolveCloudAuthUser(token: string): Promise<User | undefined> {
   const linkedUser = db.__linkAuthUser(legacyUser.id, authUser.id);
   if (!linkedUser) return undefined;
 
-  const { data: roleRow, error: roleError } = await supabaseAdmin
-    .from('user_roles')
-    .select('role')
-    .eq('user_id', authUser.id)
-    .maybeSingle();
-  linkedUser.role = !roleError && roleRow?.role === 'admin' ? 'admin' : 'user';
+  const preRoleMap = req?._preVerifiedAuth?.roleMap;
+  if (preCloud?.role) {
+    linkedUser.role = preCloud.role;
+  } else if (preRoleMap && typeof preRoleMap === 'object') {
+    linkedUser.role = preRoleMap[authUser.id] === 'admin' ? 'admin' : 'user';
+  } else {
+    if (!supabaseAdmin) {
+      const mod = await import('@/integrations/supabase/client.server');
+      supabaseAdmin = mod.supabaseAdmin;
+    }
+    const { data: roleRow, error: roleError } = await supabaseAdmin
+      .from('user_roles')
+      .select('role')
+      .eq('user_id', authUser.id)
+      .maybeSingle();
+    linkedUser.role = !roleError && roleRow?.role === 'admin' ? 'admin' : 'user';
+  }
   linkedUser.isVerified = true;
   linkedUser.authProvider = authUser.app_metadata?.provider === 'google' ? 'google' : 'email';
   return linkedUser;
 }
 
 // Resolve hosted accounts first, then retain verified external API credentials.
-export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | undefined> {
+export async function resolveUserFromAuth(tokenOrKey: string, req?: AuthenticatedRequest): Promise<User | undefined> {
   if (!tokenOrKey || typeof tokenOrKey !== 'string') return undefined;
 
   // 1. Direct API Key check (must strictly exist in DB and not be revoked)
@@ -250,7 +285,7 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
   // 2. Verify a hosted account token and map its verified email to the existing app identity.
   if (isCloudAuthToken(tokenOrKey)) {
     try {
-      const user = await resolveCloudAuthUser(tokenOrKey);
+      const user = await resolveCloudAuthUser(tokenOrKey, req);
       if (user) return user;
     } catch {
       // Do not treat an invalid hosted token as an external account token.
@@ -281,7 +316,10 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
   // 4. Cryptographically verify Firebase ID Token via RS256 + Google JWKs for companion apps.
   try {
     if (db.isInternalSessionTokenRevoked(tokenOrKey)) return undefined;
-    const payload = await verifyFirebaseIdToken(tokenOrKey);
+    const preFirebase = req?._preVerifiedAuth?.firebase?.token === tokenOrKey
+      ? req._preVerifiedAuth.firebase.payload
+      : undefined;
+    const payload = preFirebase || await verifyFirebaseIdToken(tokenOrKey);
     const firebaseUid = (payload.user_id || payload.sub) as string | undefined;
     if (firebaseUid) {
       const email = payload.email as string | undefined;
@@ -315,7 +353,7 @@ export const authenticate = async (req: AuthenticatedRequest, res: Response, nex
 
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.slice(7).trim();
-      const user = await resolveUserFromAuth(token);
+      const user = await resolveUserFromAuth(token, req);
       if (user) {
         req.user = user;
         const matchingAdminKey = apiKey && db.findUserByApiKey(String(apiKey).trim());
@@ -356,7 +394,7 @@ export const optionalAuth = async (req: AuthenticatedRequest, _res: Response, ne
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.slice(7).trim();
-      const user = await resolveUserFromAuth(token);
+      const user = await resolveUserFromAuth(token, req);
       if (user) {
         req.user = user;
         const matchingAdminKey = apiKey && db.findUserByApiKey(String(apiKey).trim());
