@@ -4,7 +4,8 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import app from "./app";
-import { db } from "./db";
+import { db, runInDatabaseContext } from "./db";
+import { commitSnapshot, canReplayDatabaseAction, SnapshotConflict } from "./services/requestState";
 import { isCloudAuthToken, PreVerifiedAuthContext, resolveUserFromAuth, verifyInternalAuthToken, verifySignedUploadToken } from "./middleware/auth";
 import { createRes } from "./shims/express";
 import {
@@ -40,29 +41,8 @@ const UPLOAD_SECURITY_HEADERS: Record<string, string> = {
 const LOCAL_UPLOADS_DIR = "/tmp/mastibase-uploads";
 const LOCAL_CHUNKS_DIR = "/tmp/mastibase-chunks";
 const LOCAL_STATE_FILE = "/tmp/mastibase_state.json";
-let localHydrated = false;
-let supabaseHydrated = false;
-let lastKnownAppStateUpdatedAt: string | null = null;
-let writeTail: Promise<void> = Promise.resolve();
-
 function isTestRuntimeEnv(): boolean {
   return process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test";
-}
-
-function computeNextUpdatedAt(): string {
-  const nowIso = new Date().toISOString();
-  if (!lastKnownAppStateUpdatedAt || nowIso > lastKnownAppStateUpdatedAt) {
-    return nowIso;
-  }
-  const prevMs = Date.parse(lastKnownAppStateUpdatedAt);
-  const nextMs = Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now() + 1;
-  return new Date(nextMs).toISOString();
-}
-
-function runWithWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-  const next = writeTail.then(fn, fn);
-  writeTail = next.then(() => undefined, () => undefined);
-  return next;
 }
 
 function hasSupabaseAdminEnv(): boolean {
@@ -393,6 +373,20 @@ export async function proxyStorageObject(
 }
 
 export async function handleLegacy(request: Request): Promise<Response> {
+  // Existing in-process tests use the legacy fixture DB; hosted requests never do.
+  const execute = () => handleLegacyInContext(request);
+  try {
+    return await (isTestRuntimeEnv() ? execute() : runInDatabaseContext(execute));
+  } catch (error) {
+    console.error("[MastiBase] Request initialization failed:", error instanceof Error ? error.message : "Unknown failure");
+    return Response.json({ success: false, error: "Server temporarily unavailable. Please retry." },
+      { status: 503, headers: { ...CORS, "Cache-Control": "no-store", "Retry-After": "2" } });
+  }
+}
+
+async function handleLegacyInContext(request: Request): Promise<Response> {
+  let localHydrated = false;
+  let lastKnownAppStateUpdatedAt: string | null = null;
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
   const url = new URL(request.url);
@@ -454,80 +448,27 @@ export async function handleLegacy(request: Request): Promise<Response> {
   };
 
   const loadDbState = async (): Promise<{ allowSupabaseWrite: boolean; rehydrated: boolean }> => {
-    let allowSupabaseWrite = true;
-    let rehydrated = false;
-    if (useSupabase && supabaseAdmin) {
-      try {
-        if (db.__dirty) {
-          // Force clean reload if a previous request left dirty uncommitted in-memory state
-          supabaseHydrated = false;
-          lastKnownAppStateUpdatedAt = null;
-        }
-        const canCheckVersion = !isTestRuntimeEnv() && supabaseHydrated && Boolean(lastKnownAppStateUpdatedAt);
-        let skipDataDownload = false;
-        let knownVersionFromMeta: string | null = null;
-
-        if (canCheckVersion) {
-          const { data: metaRow, error: metaError } = await supabaseAdmin
-            .from("app_state")
-            .select("updated_at")
-            .eq("id", 1)
-            .maybeSingle();
-          if (metaError) {
-            allowSupabaseWrite = false;
-            supabaseHydrated = false;
-            lastKnownAppStateUpdatedAt = null;
-            console.warn("[MastiBase] Supabase app_state unavailable, falling back to local state:", metaError.message);
-            hydrateLocalStateOnce();
-            return { allowSupabaseWrite, rehydrated: true };
-          }
-          knownVersionFromMeta = metaRow?.updated_at ?? null;
-          if (knownVersionFromMeta && knownVersionFromMeta === lastKnownAppStateUpdatedAt) {
-            db.__dirty = false;
-            skipDataDownload = true;
-          }
-        }
-
-        if (!skipDataDownload) {
-          const { data: row, error: loadError } = await supabaseAdmin
-            .from("app_state")
-            .select("data, updated_at")
-            .eq("id", 1)
-            .maybeSingle();
-
-          if (loadError) {
-            allowSupabaseWrite = false;
-            supabaseHydrated = false;
-            lastKnownAppStateUpdatedAt = null;
-            console.warn("[MastiBase] Supabase app_state unavailable, falling back to local state:", loadError.message);
-            hydrateLocalStateOnce();
-            rehydrated = true;
-          } else {
-            db.__dirty = false;
-            if (row?.data) {
-              db.__hydrate(row.data);
-            }
-            const nextVersion = row?.updated_at ?? knownVersionFromMeta ?? null;
-            if (lastKnownAppStateUpdatedAt && nextVersion !== lastKnownAppStateUpdatedAt) {
-              clearAuthAndRoleCaches(true);
-            }
-            supabaseHydrated = true;
-            lastKnownAppStateUpdatedAt = nextVersion;
-            rehydrated = true;
-          }
-        }
-      } catch (err: any) {
-        allowSupabaseWrite = false;
-        supabaseHydrated = false;
-        lastKnownAppStateUpdatedAt = null;
-        console.warn("[MastiBase] Supabase app_state request failed, falling back to local state:", err?.message || err);
-        hydrateLocalStateOnce();
-        rehydrated = true;
-      }
-    } else {
+    if (!useSupabase || !supabaseAdmin) {
       hydrateLocalStateOnce();
+      return { allowSupabaseWrite: true, rehydrated: true };
     }
-    return { allowSupabaseWrite, rehydrated };
+    // A fresh snapshot belongs only to this request. One read, not a version read
+    // followed by another download; never fall back to seeded/temporary account data.
+    const { data: row, error } = await supabaseAdmin
+      .from("app_state").select("data, updated_at").eq("id", 1).maybeSingle();
+    if (error || !row?.data || !row.updated_at) {
+      console.error("[MastiBase] Account state read failed:", error?.message || "Missing state");
+      throw new Error("Account state unavailable");
+    }
+    db.__dirty = false;
+    db.__hydrate(row.data);
+    lastKnownAppStateUpdatedAt = row.updated_at;
+    return { allowSupabaseWrite: true, rehydrated: true };
+  };
+
+  const saveCloudState = async () => {
+    if (!lastKnownAppStateUpdatedAt) throw new Error("Missing account state version");
+    lastKnownAppStateUpdatedAt = await commitSnapshot(supabaseAdmin, db.__snapshot(), lastKnownAppStateUpdatedAt);
   };
 
   const fetchAuthRoleMap = async (): Promise<{ roleMap: Record<string, string> | null; refreshed: boolean }> => {
@@ -841,50 +782,21 @@ export async function handleLegacy(request: Request): Promise<Response> {
     resolveLocalUploadPath,
     saveUploadFile,
     patchMediaRecord: async (mediaId: string, patch: Record<string, any>) => {
-      return runWithWriteLock(async () => {
-        const { allowSupabaseWrite } = await loadDbState();
-
-        const current = db.getMediaById(mediaId);
-        if (!current) return null;
-
-        const mergedPatch: Record<string, any> = { ...patch };
-        if (patch["qualityFiles"]) {
-          mergedPatch["qualityFiles"] = { ...(current.qualityFiles || {}), ...patch["qualityFiles"] };
-        }
-        if (patch["qualitySizes"]) {
-          mergedPatch["qualitySizes"] = { ...(current.qualitySizes || {}), ...patch["qualitySizes"] };
-        }
-        if (patch["hlsFiles"]) {
-          mergedPatch["hlsFiles"] = { ...(current.hlsFiles || {}), ...patch["hlsFiles"] };
-        }
-
-        const updated = db.updateMediaFile(mediaId, mergedPatch as any);
-        if (db.__dirty) {
-          mediaAccessCache.clear();
-          if (useSupabase && supabaseAdmin) {
-            if (allowSupabaseWrite) {
-              const nextUpdatedAt = computeNextUpdatedAt();
-              const { data: savedRow, error } = await supabaseAdmin
-                .from("app_state")
-                .upsert({ id: 1, data: db.__snapshot() as any, updated_at: nextUpdatedAt })
-                .select("updated_at")
-                .maybeSingle();
-              if (error) {
-                lastKnownAppStateUpdatedAt = null;
-                supabaseHydrated = false;
-                console.error("[MastiBase] Failed to save background quality state:", error.message);
-              } else {
-                supabaseHydrated = true;
-                lastKnownAppStateUpdatedAt = savedRow?.updated_at || nextUpdatedAt;
-              }
-            }
-          } else {
-            persistLocalStateFile();
-          }
-          db.__dirty = false;
-        }
-        return updated;
-      });
+      await loadDbState();
+      const current = db.getMediaById(mediaId);
+      if (!current) return null;
+      const mergedPatch: Record<string, any> = { ...patch };
+      for (const field of ["qualityFiles", "qualitySizes", "hlsFiles"]) {
+        if (patch[field]) mergedPatch[field] = { ...((current as any)[field] || {}), ...patch[field] };
+      }
+      const updated = db.updateMediaFile(mediaId, mergedPatch as any);
+      if (db.__dirty) {
+        if (useSupabase && supabaseAdmin) await saveCloudState();
+        else persistLocalStateFile();
+        mediaAccessCache.clear();
+        db.__dirty = false;
+      }
+      return updated;
     },
   };
 
@@ -926,7 +838,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
   const isReadOnly = request.method === "GET" || request.method === "HEAD";
 
   const executeWithDb = async (): Promise<Response> => {
-    const { allowSupabaseWrite, roleMap } = await loadDbStateWithRoles();
+    const { roleMap } = await loadDbStateWithRoles();
     if (!isTestRuntimeEnv()) {
       setTimeout(() => {
         try {
@@ -1183,48 +1095,21 @@ export async function handleLegacy(request: Request): Promise<Response> {
     }
 
     if (db.__dirty) {
+      // Commit before destructive storage work or any successful response. A
+      // version conflict cannot overwrite another user's likes/profile/inbox.
+      if (useSupabase && supabaseAdmin) await saveCloudState();
+      else persistLocalStateFile();
       mediaAccessCache.clear();
       const deletedKeys = db.consumeDeletedUploadKeys();
       if (deletedKeys.length > 0) {
         if (useSupabase && bucket) {
-          try {
-            await bucket.remove(deletedKeys);
-          } catch (err) {
-            console.warn("[MastiBase] Failed to remove deleted upload keys from cloud storage:", err);
-          }
+          try { await bucket.remove(deletedKeys); }
+          catch (err) { console.warn("[MastiBase] Storage cleanup failed:", err); }
         }
         for (const k of deletedKeys) {
           const p = resolveContainedPath(LOCAL_UPLOADS_DIR, k);
-          if (p && fs.existsSync(p)) {
-            try { fs.unlinkSync(p); } catch {}
-          }
+          if (p && fs.existsSync(p)) { try { fs.unlinkSync(p); } catch {} }
         }
-      }
-      if (useSupabase && supabaseAdmin && allowSupabaseWrite) {
-        try {
-          const nextUpdatedAt = computeNextUpdatedAt();
-          const { data: savedRow, error } = await supabaseAdmin
-            .from("app_state")
-            .upsert({ id: 1, data: db.__snapshot() as any, updated_at: nextUpdatedAt })
-            .select("updated_at")
-            .maybeSingle();
-          if (error) {
-            lastKnownAppStateUpdatedAt = null;
-            supabaseHydrated = false;
-            console.warn("[MastiBase] Failed to save data to Supabase, persisting locally:", error.message);
-            persistLocalStateFile();
-          } else {
-            supabaseHydrated = true;
-            lastKnownAppStateUpdatedAt = savedRow?.updated_at || nextUpdatedAt;
-          }
-        } catch (err: any) {
-          lastKnownAppStateUpdatedAt = null;
-          supabaseHydrated = false;
-          console.warn("[MastiBase] Supabase save threw, persisting locally:", err?.message || err);
-          persistLocalStateFile();
-        }
-      } else {
-        persistLocalStateFile();
       }
       db.__dirty = false;
     }
@@ -1244,11 +1129,21 @@ export async function handleLegacy(request: Request): Promise<Response> {
     return new Response(request.method === "HEAD" ? null : res.body, { status: res.statusCode, headers: out });
   };
 
-  if (isReadOnly) {
-    // Ensure GET waits for any in-flight write commit so latest social/profile data is returned.
-    await writeTail;
-    return executeWithDb();
+  // Retry only database-only actions, from a fresh snapshot. Uploads, payment
+  // operations and call signals are never replayed. No cross-request promise queue.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return await executeWithDb();
+    } catch (error) {
+      if (error instanceof SnapshotConflict) {
+        if (attempt < 4 && canReplayDatabaseAction(request.method, apiPath)) continue;
+        return Response.json({ success: false, error: "Data changed. Please refresh and retry." },
+          { status: 409, headers: { ...CORS, "Cache-Control": "no-store" } });
+      }
+      console.error("[MastiBase] Request failed:", error instanceof Error ? error.message : "Unknown failure");
+      return Response.json({ success: false, error: "Server temporarily unavailable. Please retry." },
+        { status: 503, headers: { ...CORS, "Cache-Control": "no-store", "Retry-After": "2" } });
+    }
   }
-
-  return runWithWriteLock(executeWithDb);
+  throw new Error("Unreachable request retry state");
 }

@@ -55,3 +55,5 @@ use the editor.
 - Decide `/uploads` access through `resolveStorageKeyOwner`: the record a file was saved for (storedName, quality, HLS files) controls it, and among posts that only reference a file the oldest wins, so pointing a public post at someone's private file can never unlock it.
 - Stage chunked-upload parts only through `stageUploadChunk`: it binds an upload to the account that started it, caps size as parts arrive, limits unfinished uploads per account and clears abandoned ones; these temporary parts are not app data.
 - Account recovery must never request a session before the email is verified; the client sends the verification link and signs out, and the server keeps rejecting unverified emails before any account lookup.
+- Isolate hosted legacy database state with request-scoped AsyncLocalStorage; never share pending promises or write queues between requests, because a canceled request can stall other users.
+- Save legacy snapshots with an atomic updated_at comparison and retry only database-only actions from fresh state; never overwrite concurrent saves or acknowledge temporary-file fallback as a Cloud save.

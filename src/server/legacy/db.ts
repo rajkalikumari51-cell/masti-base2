@@ -1,5 +1,6 @@
 // @ts-nocheck
 import fs from './shims/fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'pathe';
 import bcrypt from 'bcryptjs';
 bcrypt.setRandomFallback((n: number) => {
@@ -94,6 +95,9 @@ interface DatabaseSchema {
   admob_config?: AdMobConfig;
 }
 
+// Preserve the existing short-lived call/live channels; persisted account data is request-local.
+const realtimeState = { liveViewers: new Map(), callSignals: [], activeCallsList: [] };
+
 class Database {
   private data: DatabaseSchema = {
     users: [],
@@ -164,9 +168,10 @@ class Database {
       updatedAt: new Date().toISOString()
     }
   };
-  private liveViewers: Map<string, number> = new Map();
-  private callSignals: Array<{ id: string; senderId: string; receiverId: string; type: string; payload: any; createdAt: string }> = [];
-  private activeCallsList: Array<{ callId: string; callerId: string; receiverId: string; status: 'ringing' | 'connected' | 'ended'; callType: 'audio' | 'video'; createdAt: string }> = [];
+  private get liveViewers() { return realtimeState.liveViewers; }
+  private get callSignals() { return realtimeState.callSignals; }
+  private set callSignals(value) { realtimeState.callSignals = value; }
+  private get activeCallsList() { return realtimeState.activeCallsList; }
   private pendingDeletedUploadKeys: Set<string> = new Set();
   private isLoaded = false;
   private _userIndexCache: {
@@ -202,8 +207,8 @@ class Database {
     countsByMediaId: Map<string, { likesCount: number; commentsCount: number; sharesCount: number; savesCount: number }>;
   } | null = null;
 
-  constructor() {
-    this.init();
+  constructor(initialize = true) {
+    if (initialize) this.init();
   }
 
   private invalidateIndexes() {
@@ -8125,7 +8130,18 @@ class Database {
 
 // Lazy: Workers forbid random values at global scope, so construct on first use (inside a request).
 let __dbInstance: any = null;
-const __getDb = () => (__dbInstance ??= new Database());
+const requestDatabase = new AsyncLocalStorage<Database>();
+const __getDb = () => requestDatabase.getStore() ?? (__dbInstance ??= new Database());
+
+// No promise, account snapshot or dirty flag is shared between hosted requests.
+export function runInDatabaseContext<T>(fn: () => T, seed?: unknown): T {
+  const instance = new Database(false);
+  if (seed) {
+    instance.__hydrate(structuredClone(seed));
+    instance.__dirty = false;
+  }
+  return requestDatabase.run(instance, fn);
+}
 export const db: Database = new Proxy({} as any, {
   get(_t, prop) { const d = __getDb(); const v = d[prop]; return typeof v === 'function' ? v.bind(d) : v; },
   set(_t, prop, value) { __getDb()[prop] = value; return true; },
