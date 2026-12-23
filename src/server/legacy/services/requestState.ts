@@ -35,5 +35,12 @@ export function canReplayDatabaseAction(method: string, path: string): boolean {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return false;
   // These handlers only change the loaded database. Never replay uploads,
   // external sign-in, key management, admin actions or financial operations.
+  // Companion-app routes put the target video/user ID before the action. They
+  // must retry the same way as the flat Masti Base social routes, from fresh state.
+  if (method === 'POST' && /^\/api\/videos\/social\/videos\/[^/]+\/(?:like|save|comments|share|view|watch|report)$/.test(path)) return true;
+  if (method === 'POST' && /^\/api\/videos\/social\/users\/[^/]+\/(?:follow|block|mute)$/.test(path)) return true;
+  if (method === 'POST' && /^\/api\/videos\/(?:watch|view)$/.test(path)) return true;
+  if (method === 'PUT' && path === '/api/videos/social/profile/me') return true;
+  if (method === 'DELETE' && path === '/api/videos/social/search/history') return true;
   return /^\/api\/(?:videos\/)?social\/(?:like|likes|comment|comments|share|shares|bookmark|bookmarks|save|saves|follow|following|unfollow|watch|view|notifications|chat)(?:\/|$)/.test(path);
 }

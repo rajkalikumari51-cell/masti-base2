@@ -1,5 +1,5 @@
 # Tasks
-- [ ] Fix concurrent-request server stalls, protect simultaneous saves, and check performance without changing the UI.
+- [ ] Verify and fix concurrent Masti Video social saves; check published read/stream performance without changing the UI or live records.
 - [ ] Re-run quick and deep security scans, fix all active findings, and keep Firebase as the login provider.
 - [ ] Restore reward credits for server-verified views at the configured rate; keep payout requests manual and admin-paid.
 - [ ] Check and improve video playback startup and smoothness without changing saved quality variants.

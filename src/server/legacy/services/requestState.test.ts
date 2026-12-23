@@ -57,6 +57,23 @@ describe('Concurrent account requests', () => {
     expect(canReplayDatabaseAction('POST', '/api/videos/social/comments/comment1/like')).toBe(true);
   });
 
+  it('retries companion-app database-only aliases but never file, financial or live-signal operations', () => {
+    for (const action of ['like', 'save', 'comments', 'share', 'view', 'watch', 'report']) {
+      expect(canReplayDatabaseAction('POST', `/api/videos/social/videos/video1/${action}`)).toBe(true);
+    }
+    for (const action of ['follow', 'block', 'mute']) {
+      expect(canReplayDatabaseAction('POST', `/api/videos/social/users/user1/${action}`)).toBe(true);
+    }
+    expect(canReplayDatabaseAction('PUT', '/api/videos/social/profile/me')).toBe(true);
+    expect(canReplayDatabaseAction('DELETE', '/api/videos/social/search/history')).toBe(true);
+    expect(canReplayDatabaseAction('POST', '/api/videos/watch')).toBe(true);
+    expect(canReplayDatabaseAction('POST', '/api/videos/view')).toBe(true);
+    for (const path of ['/api/videos/upload', '/api/videos/video1/quality/360p', '/api/videos/video1/hls/360p',
+      '/api/videos/social/monetization/payout', '/api/videos/social/monetization/earn', '/api/videos/social/live/video1/count']) {
+      expect(canReplayDatabaseAction('POST', path)).toBe(false);
+    }
+  });
+
   it('keeps all three simultaneous users likes and the creators notifications after conflict retries', async () => {
     let version = '2026-12-22T00:00:00.000Z';
     let stored: unknown = {
