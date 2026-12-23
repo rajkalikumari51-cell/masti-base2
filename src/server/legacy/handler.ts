@@ -71,24 +71,34 @@ type ResolvedMediaAccess = {
 
 // Short-lived per-instance memo of "which media owns this stored file", so the
 // many byte-range and HLS segment requests of one playback do not each reload
-// the whole app snapshot. Cleared whenever this instance saves a change.
+// the whole app snapshot. Each hit must match the current Cloud snapshot version,
+// including saves/revocations performed by another instance.
 const MEDIA_ACCESS_TTL_MS = 30_000;
 const MEDIA_ACCESS_MAX_ENTRIES = 5_000;
-const mediaAccessCache = new Map<string, { value: ResolvedMediaAccess; expires: number }>();
+const mediaAccessCache = new Map<string, { value: ResolvedMediaAccess; expires: number; stateVersion: string }>();
 
-function readCachedMediaAccess(safeKey: string): ResolvedMediaAccess | null {
+async function readCachedMediaAccess(safeKey: string, client: any): Promise<ResolvedMediaAccess | null> {
   const hit = mediaAccessCache.get(safeKey);
   if (!hit) return null;
   if (hit.expires <= Date.now()) {
     mediaAccessCache.delete(safeKey);
     return null;
   }
+  // Read only the revision, never a cached authorization decision. Fail closed
+  // if Cloud cannot confirm it; TTL alone cannot detect cross-instance revocation.
+  const { data: row, error } = await client
+    .from("app_state").select("updated_at").eq("id", 1).maybeSingle();
+  if (error || !row?.updated_at) throw new Error("Media access state unavailable");
+  if (row.updated_at !== hit.stateVersion) {
+    mediaAccessCache.delete(safeKey);
+    return null;
+  }
   return hit.value;
 }
 
-function rememberMediaAccess(safeKey: string, value: ResolvedMediaAccess): void {
+function rememberMediaAccess(safeKey: string, value: ResolvedMediaAccess, stateVersion: string): void {
   if (mediaAccessCache.size >= MEDIA_ACCESS_MAX_ENTRIES) mediaAccessCache.clear();
-  mediaAccessCache.set(safeKey, { value, expires: Date.now() + MEDIA_ACCESS_TTL_MS });
+  mediaAccessCache.set(safeKey, { value, stateVersion, expires: Date.now() + MEDIA_ACCESS_TTL_MS });
 }
 
 function listMediaStorageKeys(media: any): string[] {
@@ -525,20 +535,20 @@ async function handleLegacyInContext(request: Request): Promise<Response> {
 
     // Media bytes never change the snapshot, so a recent lookup is reused instead
     // of reloading all app data for every range request or HLS segment.
-    let resolved = useSupabase ? readCachedMediaAccess(safeKey) : null;
+    let resolved = useSupabase ? await readCachedMediaAccess(safeKey, supabaseAdmin) : null;
     let stateLoaded = false;
     if (!resolved) {
       await loadDbState();
       stateLoaded = true;
       resolved = resolveMediaForStorageKey(safeKey);
-      if (resolved.found && useSupabase) {
-        rememberMediaAccess(safeKey, resolved);
+      if (resolved.found && useSupabase && lastKnownAppStateUpdatedAt) {
+        rememberMediaAccess(safeKey, resolved, lastKnownAppStateUpdatedAt);
         // One playback touches every quality file and HLS segment of the same video,
         // so remember them together instead of reloading app data per segment.
         const owningMedia = resolved.mediaId ? db.getMediaById(resolved.mediaId) : null;
         if (owningMedia) {
           for (const siblingKey of listMediaStorageKeys(owningMedia)) {
-            if (siblingKey !== safeKey) rememberMediaAccess(siblingKey, resolved);
+            if (siblingKey !== safeKey) rememberMediaAccess(siblingKey, resolved, lastKnownAppStateUpdatedAt);
           }
         }
       }
